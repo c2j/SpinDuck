@@ -306,6 +306,119 @@ fn should_fold_zero_mod_chain_in_static_sql() {
 }
 
 #[test]
+fn should_keep_aggregate_operand_context_in_grouped_count() {
+    // V61 三轮复审阻断①：`COUNT(*) % 2` 的操作数若被移入无 FROM 派生表，
+    // COUNT 变成派生表单行计数 → 每组值错误。unsafe 操作数 + 非零字面量
+    // 除数走内核原生 `%`，聚合上下文与基数保持。
+    // grouped_nums：x=1 三行、x=2 两行 → COUNT 3%2=1、2%2=0。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE grouped_nums(x BIGINT)",
+        "INSERT INTO grouped_nums VALUES (1),(1),(1),(2),(2)",
+        "CREATE TABLE out_grp(a BIGINT, b BIGINT)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let sql = "CREATE PROCEDURE p_grp IS BEGIN \
+        FOR r IN SELECT x, COUNT(*) % 2 AS m FROM grouped_nums GROUP BY x LOOP \
+        INSERT INTO out_grp VALUES (r.x, r.m); END LOOP; END;";
+    eng.register(sql).unwrap();
+    eng.call("p_grp", &[]).unwrap();
+    let got = eng
+        .ex
+        .query("SELECT a, b FROM out_grp ORDER BY a", &BindMap::new())
+        .unwrap()
+        .fetch_many(10);
+    assert_eq!(
+        got,
+        vec![
+            vec![SpinValue::Int(1), SpinValue::Int(1)],
+            vec![SpinValue::Int(2), SpinValue::Int(0)],
+        ]
+    );
+}
+
+#[test]
+fn should_keep_aggregate_operand_cardinality_without_group_by() {
+    // V61 三轮复审阻断②：无 GROUP BY 的 `COUNT(*) % 2` 若被改写，
+    // 结果从一行变成基表行数（旧实现实测三行）。非零字面量除数走
+    // 内核原生 `%`，聚合基数不变。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE nums(x BIGINT)",
+        "INSERT INTO nums VALUES (1),(2),(3),(4)",
+        "CREATE TABLE out_cnt(a BIGINT, b BIGINT)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let sql = "CREATE PROCEDURE p_cnt IS BEGIN \
+        FOR r IN SELECT COUNT(*) % 2 AS m, 0 AS z FROM nums LOOP \
+        INSERT INTO out_cnt VALUES (r.m, r.z); END LOOP; END;";
+    eng.register(sql).unwrap();
+    eng.call("p_cnt", &[]).unwrap();
+    let got = eng
+        .ex
+        .query("SELECT a, b FROM out_cnt", &BindMap::new())
+        .unwrap()
+        .fetch_many(10);
+    // COUNT(*)=4 → 4%2=0，且只产生一行
+    assert_eq!(got, vec![vec![SpinValue::Int(0), SpinValue::Int(0)]]);
+}
+
+#[test]
+fn should_keep_window_operand_context() {
+    // V61 三轮复审阻断③：`SUM(x) OVER () % 2` 的窗口函数进派生表是
+    // 语法错误（KERNEL-0010）。unsafe 操作数 + 非零字面量除数原样走
+    // 内核。`OVER (ORDER BY x)` 行级累计和 1,3,6,10 → %2 = 1,1,0,0。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE wnums(x BIGINT)",
+        "INSERT INTO wnums VALUES (1),(2),(3),(4)",
+        "CREATE TABLE out_win(a BIGINT, b BIGINT)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let sql = "CREATE PROCEDURE p_win IS BEGIN \
+        FOR r IN SELECT x, SUM(x) OVER (ORDER BY x) % 2 AS m FROM wnums \
+        ORDER BY x LOOP \
+        INSERT INTO out_win VALUES (r.x, r.m); END LOOP; END;";
+    eng.register(sql).unwrap();
+    eng.call("p_win", &[]).unwrap();
+    let got = eng
+        .ex
+        .query("SELECT a, b FROM out_win ORDER BY a", &BindMap::new())
+        .unwrap()
+        .fetch_many(10);
+    assert_eq!(
+        got,
+        vec![
+            vec![SpinValue::Int(1), SpinValue::Int(1)],
+            vec![SpinValue::Int(2), SpinValue::Int(1)],
+            vec![SpinValue::Int(3), SpinValue::Int(0)],
+            vec![SpinValue::Int(4), SpinValue::Int(0)],
+        ]
+    );
+}
+
+#[test]
+fn should_reject_aggregate_operand_with_variable_divisor_e2e() {
+    // unsafe 操作数 + 不可判定除数 → 显式 BIZ-0136，不静默分歧
+    // （内核 % 零模=NULL vs MOD(n,0)=n 口径不同，必须 fail-loud）。
+    let mut eng = engine();
+    eng.ex
+        .execute("CREATE TABLE nums(x BIGINT)", &BindMap::new())
+        .unwrap();
+    eng.ex
+        .execute("INSERT INTO nums VALUES (1),(2)", &BindMap::new())
+        .unwrap();
+    let sql = "CREATE PROCEDURE p_rej IS \
+        d NUMBER; BEGIN \
+        SELECT COUNT(*) % d INTO d FROM nums; END;";
+    let error = eng.register(sql).unwrap_err();
+    assert_eq!(error.code.0, "BIZ-0136", "{error:?}");
+}
+
+#[test]
 fn should_reject_infix_mod_with_unary_plus_operand() {
     // 参照实测 `7 mod +3` 是语法错误（一元 + 不是值起始），与 `-` 同口径
     let mut eng = engine();

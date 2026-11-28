@@ -1,0 +1,185 @@
+use super::*;
+
+/// 单层绑定形态（fold 输出），测试期望复用同一拼装避免长串漂移。
+fn bound(a: &str, b: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN __sp_mod_b = 0 THEN __sp_mod_a \
+         ELSE __sp_mod_a % __sp_mod_b END \
+         FROM (SELECT {a} AS __sp_mod_a, {b} AS __sp_mod_b) AS __sp_mod_t)"
+    )
+}
+
+#[test]
+fn should_rewrite_infix_percent_zero_guard() {
+    assert_eq!(
+        rewrite_mod_zero("SELECT 7 % 0").unwrap(),
+        format!("SELECT {}", bound("7", "0"))
+    );
+}
+
+#[test]
+fn should_rewrite_mod_call() {
+    assert_eq!(
+        rewrite_mod_zero("SELECT mod(7, 0)").unwrap(),
+        format!("SELECT {}", bound("7", "0"))
+    );
+}
+
+#[test]
+fn should_keep_nonzero_cases_semantics() {
+    // 非零除数：CASE 条件不命中 → ELSE 分支，值语义不变
+    assert_eq!(
+        rewrite_mod_zero("SELECT 7 % 3").unwrap(),
+        format!("SELECT {}", bound("7", "3"))
+    );
+}
+
+#[test]
+fn should_fold_chains_left_associative() {
+    // ((a % b) % c)：内层先绑定，外层把内层整体作为左操作数再绑定一次
+    let inner = bound("a", "b");
+    let got = rewrite_mod_zero("SELECT a % b % c").unwrap();
+    assert_eq!(got, format!("SELECT {}", bound(&inner, "c")));
+}
+
+#[test]
+fn should_rewrite_nested_mod_inside_call_args() {
+    let got = rewrite_mod_zero("SELECT abs(mod(x, 0)) FROM t").unwrap();
+    assert_eq!(got, format!("SELECT abs({}) FROM t", bound("x", "0")));
+}
+
+#[test]
+fn should_not_touch_like_percent_in_string() {
+    assert_eq!(
+        rewrite_mod_zero("SELECT c FROM t WHERE n LIKE 'A%'").unwrap(),
+        "SELECT c FROM t WHERE n LIKE 'A%'"
+    );
+}
+
+#[test]
+fn should_keep_text_without_mod_or_percent() {
+    assert_eq!(rewrite_mod_zero("SELECT 1 + 2").unwrap(), "SELECT 1 + 2");
+}
+
+#[test]
+fn should_keep_null_operand_propagation_shape() {
+    // NULL 除数：CASE 条件非真 → ELSE 分支 NULL 传播（内核 % 对 NULL 得 NULL）
+    assert_eq!(
+        rewrite_mod_zero("SELECT 7 % NULL").unwrap(),
+        format!("SELECT {}", bound("7", "NULL"))
+    );
+}
+
+#[test]
+fn should_treat_plus_after_operand_as_binary_not_unary() {
+    // `1 + (a * b) % 1000`：% 比算术紧，折叠区是紧子表达式；二元 + 不得
+    // 被当成一元前缀吞进左操作数（FR.q3 首跑实测）
+    assert_eq!(
+        rewrite_mod_zero("SELECT 1 + (a * b) % 1000 FROM t").unwrap(),
+        format!("SELECT 1 + {} FROM t", bound("(a * b)", "1000"))
+    );
+}
+
+#[test]
+fn should_handle_nested_percent_group_in_arithmetic() {
+    let got = rewrite_mod_zero("SELECT (1 + (a * 7) % 1000) % 5 = 1 FROM t").unwrap();
+    assert!(
+        got.contains(&format!("(1 + {})", bound("(a * 7)", "1000"))),
+        "{got}"
+    );
+    assert!(got.contains("__sp_mod_b = 0"), "{got}");
+}
+
+#[test]
+fn should_keep_long_chain_rewrite_linear() {
+    // 三轮复审阻断 2：16 操作数旧实现 acc/b 双份复制 → 2^k 膨胀（89B→1.24MB）。
+    // 操作数绑定形态每层只加常数包装，输出规模线性。
+    let expr = (1..=16)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(" % ");
+    let got = rewrite_mod_zero(&format!("SELECT {expr}")).unwrap();
+    assert!(got.len() < 20_000, "len={}", got.len());
+}
+
+#[test]
+fn should_keep_unary_minus_operand_in_chain() {
+    // 行首/运算符后的 `-` 是一元：`-7 % 3` 的左操作数是 -7
+    assert_eq!(
+        rewrite_mod_zero("SELECT -7 % 3").unwrap(),
+        format!("SELECT {}", bound("-7", "3"))
+    );
+}
+
+// ── V61 三轮复审阻断：聚合/窗口/子查询操作数不得移入派生表 ──
+
+#[test]
+fn should_pass_through_aggregate_operand_with_nonzero_literal() {
+    // COUNT(*) % 2：unsafe 操作数 + 非零字面量除数 → 内核原生 %
+    // （b≠0 时 MOD 语义与原生 % 一致，且保住聚合上下文/基数）
+    assert_eq!(
+        rewrite_mod_zero("SELECT x, COUNT(*) % 2 FROM t GROUP BY x").unwrap(),
+        "SELECT x, COUNT(*) % 2 FROM t GROUP BY x"
+    );
+}
+
+#[test]
+fn should_pass_through_mod_call_with_aggregate_and_literal() {
+    // mod(count(*), 2) → count(*) % 2（产物不得含 mod(，防变换不收敛）
+    assert_eq!(
+        rewrite_mod_zero("SELECT mod(count(*), 2) FROM t").unwrap(),
+        "SELECT count(*) % 2 FROM t"
+    );
+}
+
+#[test]
+fn should_reduce_aggregate_operand_with_zero_literal() {
+    // COUNT(*) % 0 → MOD(n,0)=n 精确语义 = COUNT(*) 本身
+    assert_eq!(
+        rewrite_mod_zero("SELECT COUNT(*) % 0 FROM t").unwrap(),
+        "SELECT COUNT(*) FROM t"
+    );
+}
+
+#[test]
+fn should_reject_aggregate_operand_with_variable_divisor() {
+    // COUNT(*) % v：除数不可证非零 → 显式 BIZ-0136（不得静默走 NULL 口径）
+    let err = rewrite_mod_zero("SELECT COUNT(*) % v FROM t").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136", "{}", err.message);
+}
+
+#[test]
+fn should_reject_mod_call_with_aggregate_and_variable_divisor() {
+    let err = rewrite_mod_zero("SELECT mod(count(*), v) FROM t").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136", "{}", err.message);
+}
+
+#[test]
+fn should_pass_through_window_operand_with_literal() {
+    // SUM(x) OVER () % 2：OVER → unsafe；字面量非零除数 → 原生 %
+    assert_eq!(
+        rewrite_mod_zero("SELECT SUM(x) OVER () % 2 FROM t").unwrap(),
+        "SELECT SUM(x) OVER () % 2 FROM t"
+    );
+}
+
+#[test]
+fn should_reject_window_operand_with_variable_divisor() {
+    let err = rewrite_mod_zero("SELECT SUM(x) OVER () % v FROM t").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136", "{}", err.message);
+}
+
+#[test]
+fn should_reject_subquery_operand_with_variable_divisor() {
+    // 标量子查询操作数同样不能进派生表（相关引用会脱离外层行）
+    let err = rewrite_mod_zero("SELECT (SELECT max(y) FROM t2) % v FROM t").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136", "{}", err.message);
+}
+
+#[test]
+fn should_keep_safe_operands_bound_form() {
+    // 普通列/字面量/算术操作数不回退：仍走操作数绑定形态
+    let got = rewrite_mod_zero("SELECT a + b % c * 2 FROM t").unwrap();
+    assert!(got.contains("__sp_mod_a"), "{got}");
+    assert!(got.contains("__sp_mod_b"), "{got}");
+}
