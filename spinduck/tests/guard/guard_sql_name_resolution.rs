@@ -299,3 +299,84 @@ fn should_reject_date_arithmetic_loudly_until_supported() {
     // 参照语义（次日）登记为未支持（V60 已知差距）
     assert_eq!(error.code.0, "BIZ-0112", "{}", error.message);
 }
+
+/// 阻断 1（schema 限定表名别名漏收）：`FROM main.item item`——第一遍
+/// expect_table 只消费单 token（main），Dot 清 alias_armed，真别名 item
+/// 漏收 → `item.i_item_sk` 与 `item` 别名被替换成 `$v_item`。
+/// 表名按完整限定链 `name(.name)*` 扫描，链完才武装别名位。
+#[test]
+fn should_keep_alias_after_schema_qualified_table_name() {
+    let ddl = [
+        "CREATE TABLE item(i_item_sk INTEGER, i_name VARCHAR(20))",
+        "INSERT INTO item VALUES (1, 'A'), (2, 'B')",
+    ];
+    let sql = "CREATE OR REPLACE FUNCTION f_q(item IN INTEGER, p IN INTEGER) \
+         RETURN NUMBER IS x NUMBER; BEGIN \
+         SELECT COUNT(*) INTO x FROM main.item item \
+         WHERE item.i_item_sk = p; RETURN x; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    // p=2：别名 item 遮蔽参数 item，限定前缀 item. 保留 → 命中 1 行
+    let r = eng
+        .call("f_q", &[SpinValue::Int(0), SpinValue::Int(2)])
+        .unwrap()
+        .return_value
+        .unwrap();
+    assert_eq!(r, SpinValue::Int(1));
+}
+
+/// 阻断 2（嵌套子查询别名泄漏）：`(SELECT COUNT(*) FROM supplier s)` 的
+/// 别名 s 是内层查询块作用域，不得抑制外层同名 PL 变量——外层 `s +`
+/// 必须替换为 `$v_s`（参照 7 + COUNT(*)=2 → 9；旧实现外层 s 未替换，
+/// 运行期 KERNEL-0010 column s not found）。
+#[test]
+fn should_not_leak_inner_query_alias_to_outer_scope() {
+    let ddl = [
+        "CREATE TABLE supplier(s_suppkey INTEGER, s_name VARCHAR(20))",
+        "INSERT INTO supplier VALUES (1, 'A'), (2, 'B')",
+    ];
+    let sql = "CREATE OR REPLACE FUNCTION f_scope(s IN NUMBER) RETURN NUMBER IS \
+         x NUMBER; BEGIN \
+         SELECT s + (SELECT COUNT(*) FROM supplier s) INTO x FROM sys_dummy; \
+         RETURN x; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    let r = eng
+        .call("f_scope", &[SpinValue::Int(7)])
+        .unwrap()
+        .return_value
+        .unwrap();
+    assert_eq!(
+        r,
+        SpinValue::Int(9),
+        "外层 s 按 PL 变量替换，内层别名不外泄"
+    );
+}
+
+/// 相关子查询反向守护：外层别名在内层子查询里必须保持可见
+/// （别名作用域 = 定义块 + 祖先块——内层引用祖先别名不得被替换）。
+#[test]
+fn should_keep_ancestor_alias_visible_inside_subquery() {
+    let ddl = [
+        "CREATE TABLE supplier(s_suppkey INTEGER, s_nationkey INTEGER)",
+        "CREATE TABLE nation(n_nationkey INTEGER)",
+        "INSERT INTO supplier VALUES (1, 1), (2, 9)",
+        "INSERT INTO nation VALUES (1)",
+    ];
+    // 参数 s 与外层别名 s 同名：整个语句的 s 按别名执行（含子查询内
+    // 的相关引用 s.s_nationkey）——s_suppkey=1 的行 nationkey=1 命中
+    let sql = "CREATE OR REPLACE FUNCTION f_corr(s IN NUMBER) RETURN NUMBER IS \
+         x NUMBER; BEGIN \
+         SELECT COUNT(*) INTO x FROM supplier s \
+         WHERE EXISTS (SELECT 1 FROM nation n \
+                       WHERE n.n_nationkey = s.s_nationkey); \
+         RETURN x; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    let r = eng
+        .call("f_corr", &[SpinValue::Int(0)])
+        .unwrap()
+        .return_value
+        .unwrap();
+    assert_eq!(r, SpinValue::Int(1), "相关子查询引用祖先别名 s 须保持");
+}

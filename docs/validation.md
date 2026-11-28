@@ -6016,13 +6016,23 @@ G.margin.fn / PR.hoist 的守护版）。
 
 ### 实现
 
-- **名字解析两遍**（`sql/rewrite/tokens.rs`；`rewrite_tokens` 与
+- **名字解析两遍**（`sql/rewrite/tokens.rs` 主循环 + `tokens/` 子模块
+  `name_collect`/`name_guard`/`scope`；`rewrite_tokens` 与
   `rewrite_tokens_with_rules` 共用 `SqlNameGuard`）：
   - 第一遍 `collect_sql_names`：FROM 域内表别名收集（`FROM t x` /
-    `FROM t AS x` / 逗号连接 / JOIN），别名=**整句遮蔽**外层 PL 名
-    （限定前缀在 select 列表先于 FROM 出现，必须预收集）；表名**不登记**
-    ——裸表名在表达式里是整行结构体（C0 守护实测）。
-  - 第二遍位置保护：FROM/JOIN/UPDATE/INTO 之后的表名 Protect；`AS` 后
+    `FROM t AS x` / 逗号连接 / JOIN），别名按**查询块帧**记录可见范围
+    ——帧 id ∈ {0 顶层} ∪ 当前祖先查询块栈：内层子查询定义的别名**不
+    泄漏到外层**（六轮复审阻断 2：`(SELECT COUNT(*) FROM supplier s)`
+    的 s 曾整句抑制外层同名 PL 变量 → 外层 `s` 未替换、运行期
+    KERNEL-0010；参照返回 9）；相关子查询引用祖先别名保持
+    （`should_keep_ancestor_alias_visible_inside_subquery`）。表名
+    **不登记**——裸表名在表达式里是整行结构体（C0 守护实测）。
+  - 第二遍位置保护：FROM/JOIN/UPDATE/INTO 之后的表名按**完整限定名
+    链** `name(.name)*` 扫描（`qualified_table_chain_end`，含
+    QuotedIdent/Keyword 右段与注释穿插）——链段逐词元 Protect、链尽
+    才武装别名位（六轮复审阻断 1：`FROM main.item item` 单 token 消费
+    会让 Dot 清掉 alias_armed、真别名漏收 → `item.` 前缀被替换成
+    `$v_item.`、ENG-0045）；`AS` 后
     **单 Ident 窗口** Protect（窗口只被 Ident/QuotedIdent 消费——
     `CAST(x AS DECIMAL)` 等类型 Keyword 终结窗口，注释穿透；首版缺陷：
     Keyword 不消费窗口会把 `CASE r.security_id` 的记录变量 `r` 误保护，
@@ -6052,10 +6062,12 @@ G.margin.fn / PR.hoist 的守护版）。
 
 ### 守护与探针证据
 
-- `tests/guard/guard_sql_name_resolution.rs`（9 例）：G.late（别名遮蔽）/
+- `tests/guard/guard_sql_name_resolution.rs`（12 例）：G.late（别名遮蔽）/
   C0（参数名=表名）/ D0（列别名=变量）/ X2（INSERT 列清单）/ D1 /
   G.margin.fn+PR.hoist（DATE 键集翻页）/ SUBSTRING FROM /
-  IS NOT DISTINCT FROM / CAST…AS Keyword 回归。
+  IS NOT DISTINCT FROM / CAST…AS Keyword 回归 /
+  `main.item item` 限定名链别名（六轮阻断 1）/
+  内层子查询别名不泄漏外层（六轮阻断 2）/ 相关子查询祖先别名可见。
 - 探针复跑（`run_probes.sh`）：`converted_ba=6` 不回退；
   C0.fn/D0.fn/X2/G.service(.fn)/G.ship/G.global(.fn) KERNEL-0011→ok；
   **G.late/G.margin.fn/PR.hoist ERR→OK**；off_err 16→10（余下均为预期
@@ -6154,6 +6166,22 @@ fold 与 ast.rs MOD 分支同口径分流：
    原生 `%`、其余显式 BIZ-0136；不再"fail-loud 交给内核报错"，而是
    改写层显式判定。`min(a,b)`/`max(a,b)` 标量多参形态按聚合名误判
    unsafe（方向只偏拒绝/原生 `%`，不产错误改写），已知取舍。
-3. **窗口规约内的 `%` 不改写**：`OVER (…)` 后缀整体跳过扫描（后缀内
-   表达式留在原上下文，内核 `%` 零模=NULL 与 MOD 口径的边界分歧在
-   该位置不展开——窗口规约内 MOD(n,0) 语义按内核口径）。
+3. **窗口规约内的 `%`/`mod()`**（五轮修复 `74bbd15`，更正四轮登记）：
+   `extend_postfix` 粘合 `OVER (…)` 规约时**递归处理规约内容**——
+   规约内 `% 0`/`mod(x,0)` 走纯文本内联折叠（`a % 0` → `a`，无派生表、
+   任何上下文合法）；非零/NULL 字面量除数原样保留（内核 `%` 与 MOD
+   口径在 b≠0/NULL 下一致）；变量/表达式除数在窗口规约内**显式
+   BIZ-0136**（绑定形态 `(SELECT … FROM (SELECT a,b) t)` 在规约内
+   不可用，不得静默回落内核 NULL 语义）。窗口函数本身仍不入派生表
+   （四轮形态保持）。
+
+### 五轮复审阻断：窗口规约内 `% 0` 未改写（修复 `74bbd15`）
+
+- 复现：`SELECT x, SUM(x) OVER (ORDER BY x % 0) FROM wnums` → 参照
+  (1,1),(2,3),(3,6)，旧值 (1,6),(2,6),(3,6)——`extend_postfix` 把
+  `OVER(…)` 整体并入外层操作数后跳过不递归，规约内 `% 0` 未改写走
+  内核 NULL 语义 → ORDER BY 退化为常量。
+- 修复：`mod_zero` 扫描加 `spec` 模式——进入 OVER/FILTER/WITHIN GROUP
+  规约括号域后按上表分流；`rewrite_mod_zero`/`rewrite_mod_zero_mode`
+  贯穿 `spec: bool`。守护：`wnums` 逐值累计和 + 变量除数 BIZ-0136 +
+  `mod()` 形态同口径（`guard_pl_mod_reject.rs`）。
