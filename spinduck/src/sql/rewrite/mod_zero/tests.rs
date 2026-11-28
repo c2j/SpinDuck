@@ -183,3 +183,58 @@ fn should_keep_safe_operands_bound_form() {
     assert!(got.contains("__sp_mod_a"), "{got}");
     assert!(got.contains("__sp_mod_b"), "{got}");
 }
+
+// ── 五轮复审阻断：窗口规约（OVER/FILTER/WITHIN GROUP 括号组）内的 %/mod() ──
+// 规约内不能进派生表：字面量 0 内联折叠、非零/NULL 字面量原生保留、
+// 变量/表达式除数显式 BIZ-0136。
+
+#[test]
+fn should_fold_percent_zero_inside_over_spec() {
+    assert_eq!(
+        rewrite_mod_zero("SELECT x, SUM(x) OVER (ORDER BY x % 0) FROM t").unwrap(),
+        "SELECT x, SUM(x) OVER (ORDER BY x) FROM t"
+    );
+}
+
+#[test]
+fn should_keep_nonzero_literal_inside_over_spec() {
+    // 非零字面量除数：内核原生 % 与 MOD 口径一致，原样保留
+    assert_eq!(
+        rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY x % 2) FROM t").unwrap(),
+        "SELECT SUM(x) OVER (ORDER BY x % 2) FROM t"
+    );
+}
+
+#[test]
+fn should_reject_variable_divisor_inside_over_spec() {
+    let err = rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY x % v) FROM t").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136", "{}", err.message);
+}
+
+#[test]
+fn should_fold_mod_call_inside_over_spec() {
+    assert_eq!(
+        rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY mod(x, 0)) FROM t").unwrap(),
+        "SELECT SUM(x) OVER (ORDER BY x) FROM t"
+    );
+    let err = rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY mod(x, v)) FROM t").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136", "{}", err.message);
+}
+
+#[test]
+fn should_fold_percent_zero_inside_filter_spec() {
+    // FILTER (WHERE …) 同属聚合后缀规约，口径一致
+    assert_eq!(
+        rewrite_mod_zero("SELECT SUM(x) FILTER (WHERE x % 0 > 1) FROM t").unwrap(),
+        "SELECT SUM(x) FILTER (WHERE x > 1) FROM t"
+    );
+}
+
+#[test]
+fn should_not_bind_window_function_operand_itself() {
+    // 四轮形态保持：窗口函数作 % 操作数 + 非零字面量 → 原生 %，不进派生表
+    assert_eq!(
+        rewrite_mod_zero("SELECT SUM(x) OVER () % 2 FROM t").unwrap(),
+        "SELECT SUM(x) OVER () % 2 FROM t"
+    );
+}

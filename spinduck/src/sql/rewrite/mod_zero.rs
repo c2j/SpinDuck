@@ -44,6 +44,14 @@ pub(crate) use operand::{literal_class, operand_unsafe, LitClass};
 ///   NULL 除数两侧皆得 NULL）；
 /// - 其余（变量/表达式/不可判定）→ 显式 BIZ-0136 拒绝，不静默产生分歧。
 pub fn rewrite_mod_zero(text: &str) -> Result<String, EngineError> {
+    rewrite_mod_zero_mode(text, false)
+}
+
+/// `spec=true`：窗口/聚合后缀规约（OVER/FILTER/WITHIN GROUP 括号组）内部——
+/// 这里不能进派生表，`%`/`mod()` 只按除数字面量可证明性做**纯文本**处理：
+/// 字面量 0 内联折叠（`a % 0` → `a`，任何上下文合法）、非零/NULL 字面量
+/// 原生保留、变量/表达式除数显式 BIZ-0136（五轮复审阻断）。
+fn rewrite_mod_zero_mode(text: &str, spec: bool) -> Result<String, EngineError> {
     let lower = text.to_ascii_lowercase();
     if !lower.contains('%') && !lower.contains("mod") {
         return Ok(text.to_string());
@@ -51,7 +59,7 @@ pub fn rewrite_mod_zero(text: &str) -> Result<String, EngineError> {
     let Ok(toks) = Tokenizer::new(text).tokenize() else {
         return Ok(text.to_string());
     };
-    let spans = mod_spans(text, &toks)?;
+    let spans = mod_spans(text, &toks, spec)?;
     if spans.is_empty() {
         return Ok(text.to_string());
     }
@@ -74,7 +82,7 @@ fn is_lparen(tws: Option<&TokenWithSpan>) -> bool {
 }
 
 /// 扫描词元流，收集全部改写区间（按起点递增、互不重叠）。
-fn mod_spans(text: &str, toks: &[TokenWithSpan]) -> Result<Vec<Span>, EngineError> {
+fn mod_spans(text: &str, toks: &[TokenWithSpan], spec: bool) -> Result<Vec<Span>, EngineError> {
     let mut out: Vec<Span> = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
@@ -87,7 +95,7 @@ fn mod_spans(text: &str, toks: &[TokenWithSpan]) -> Result<Vec<Span>, EngineErro
         }
         // `mod(` 函数调用：恰好两个实参 → 零守卫 CASE
         if is_mod_ident(&toks[i].token) && is_lparen(toks.get(i + 1)) {
-            if let Some(sp) = mod_call_span(text, toks, i)? {
+            if let Some(sp) = mod_call_span(text, toks, i, spec)? {
                 out.push(sp.span);
                 i = sp.next;
                 continue;
@@ -100,10 +108,21 @@ fn mod_spans(text: &str, toks: &[TokenWithSpan]) -> Result<Vec<Span>, EngineErro
         // OVER/FILTER/WITHIN GROUP 后缀属于操作数整体（V61）
         let first_end = extend_postfix(text, toks, raw_end);
         if is_percent(toks.get(first_end)) {
-            if let Some(sp) = chain_span(text, toks, i, first_end)? {
+            if let Some(sp) = chain_span(text, toks, i, first_end, spec)? {
                 out.push(sp.span);
                 i = sp.next;
                 continue;
+            }
+        }
+        // 聚合后缀规约内容递归 spec 口径：% 0 内联折叠、非零/NULL 原生、
+        // 变量除数 BIZ-0136（五轮复审阻断——规约内不能进派生表）。
+        // 走链分支时后缀已含在操作数切片内，由 operand_of 的递归改写处理。
+        if first_end > raw_end {
+            let pf = (toks[raw_end].span.start, toks[first_end - 1].span.end);
+            let pf_text = &text[pf.0..pf.1];
+            let rewritten = rewrite_mod_zero_mode(pf_text, true)?;
+            if rewritten != pf_text {
+                out.push((pf.0, pf.1, rewritten));
             }
         }
         // 非链主元：包装形态（调用/括号组/CASE）内部还可能藏着 mod()/%，递归。
@@ -118,7 +137,7 @@ fn mod_spans(text: &str, toks: &[TokenWithSpan]) -> Result<Vec<Span>, EngineErro
             if head_end < tail_start {
                 let inner = &text[head_end..tail_start];
                 if needs_rewrite(inner) {
-                    let rewritten = rewrite_mod_zero(inner)?;
+                    let rewritten = rewrite_mod_zero_mode(inner, spec)?;
                     if rewritten != inner {
                         let new_text = format!(
                             "{}{}{}",
@@ -185,11 +204,12 @@ fn operand_of(
     toks: &[TokenWithSpan],
     from: usize,
     to: usize,
+    spec: bool,
 ) -> Result<Operand, EngineError> {
     let orig = slice(text, toks, from, to);
     let unsafe_ctx = operand_unsafe(&orig);
     Ok(Operand {
-        text: rewrite_mod_zero(orig.trim())?,
+        text: rewrite_mod_zero_mode(orig.trim(), spec)?,
         unsafe_ctx,
     })
 }
@@ -199,6 +219,7 @@ fn mod_call_span(
     text: &str,
     toks: &[TokenWithSpan],
     i: usize,
+    spec: bool,
 ) -> Result<Option<ScanHit>, EngineError> {
     let Some(close) = match_paren(toks, i + 1) else {
         return Ok(None);
@@ -207,10 +228,14 @@ fn mod_call_span(
     if args.len() != 2 {
         return Ok(None);
     }
-    let a = operand_of(text, toks, args[0].0, args[0].1)?;
-    let b = operand_of(text, toks, args[1].0, args[1].1)?;
+    let a = operand_of(text, toks, args[0].0, args[0].1, spec)?;
+    let b = operand_of(text, toks, args[1].0, args[1].1, spec)?;
     Ok(Some(ScanHit {
-        span: (toks[i].span.start, toks[close - 1].span.end, fold(&[a, b])?),
+        span: (
+            toks[i].span.start,
+            toks[close - 1].span.end,
+            fold(&[a, b], spec)?,
+        ),
         next: close,
     }))
 }
@@ -221,13 +246,14 @@ fn chain_span(
     toks: &[TokenWithSpan],
     first: usize,
     first_end: usize,
+    spec: bool,
 ) -> Result<Option<ScanHit>, EngineError> {
-    let mut operands = vec![operand_of(text, toks, first, first_end)?];
+    let mut operands = vec![operand_of(text, toks, first, first_end, spec)?];
     let mut op_at = first_end;
     let mut cursor = first_end;
     while let Some(raw) = primary_end(text, toks, op_at + 1) {
         let next = extend_postfix(text, toks, raw);
-        operands.push(operand_of(text, toks, op_at + 1, next)?);
+        operands.push(operand_of(text, toks, op_at + 1, next, spec)?);
         cursor = next;
         if !is_percent(toks.get(next)) {
             break;
@@ -241,7 +267,7 @@ fn chain_span(
         span: (
             toks[first].span.start,
             toks[cursor - 1].span.end,
-            fold(&operands)?,
+            fold(&operands, spec)?,
         ),
         next: cursor,
     }))
@@ -259,7 +285,10 @@ fn chain_span(
 /// 按除数可证明性分流——字面量 0 退化为被除数、非零数值/NULL 字面量走
 /// 内核原生 `%`、其余显式 BIZ-0136。unsafe 一旦出现，acc 侧保持 unsafe
 /// （绑定产物内嵌该操作数）。
-fn fold(operands: &[Operand]) -> Result<String, EngineError> {
+fn fold(operands: &[Operand], spec: bool) -> Result<String, EngineError> {
+    if spec {
+        return fold_in_spec(operands);
+    }
     let mut acc = operands[0].text.clone();
     let mut acc_unsafe = operands[0].unsafe_ctx;
     for op in &operands[1..] {
@@ -284,6 +313,28 @@ fn fold(operands: &[Operand]) -> Result<String, EngineError> {
             );
         }
         acc_unsafe |= op.unsafe_ctx;
+    }
+    Ok(acc)
+}
+
+/// 规约（spec）模式折叠：操作数不动位置，永不进派生表——只按除数
+/// 字面量可证明性做纯文本处理。`a % 0` → `a`（MOD(n,0)=n 精确）；
+/// 非零/NULL 字面量保留内核原生 `%`（两口径一致）；变量/表达式除数
+/// 无法证明 ≠0 → BIZ-0136，不静默回落内核 NULL 语义（五轮复审阻断）。
+fn fold_in_spec(operands: &[Operand]) -> Result<String, EngineError> {
+    let mut acc = operands[0].text.clone();
+    for op in &operands[1..] {
+        acc = match literal_class(&op.text) {
+            LitClass::Zero => acc,
+            LitClass::NonZero | LitClass::Null => format!("{acc} % {}", op.text),
+            LitClass::Other => {
+                return Err(EngineError::business(
+                    136,
+                    "MOD zero-guard: non-literal divisor inside window/aggregate \
+                     spec (derived-table binding unavailable)",
+                ));
+            }
+        };
     }
     Ok(acc)
 }

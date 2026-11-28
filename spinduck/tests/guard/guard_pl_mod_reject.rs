@@ -401,6 +401,58 @@ fn should_keep_window_operand_context() {
 }
 
 #[test]
+fn should_fold_zero_mod_inside_window_spec() {
+    // 五轮复审阻断：`OVER (ORDER BY x % 0)` 规约内不能进派生表——
+    // 字面量 0 内联折叠 `x % 0` → `x`，窗口累计语义保持。
+    // wnums (1,2,3)：ORDER BY x → 累计和 1,3,6。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE wspec(x BIGINT)",
+        "INSERT INTO wspec VALUES (3),(1),(2)",
+        "CREATE TABLE out_wspec(a BIGINT, b BIGINT)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let sql = "CREATE PROCEDURE p_wspec IS BEGIN \
+        FOR r IN SELECT x, SUM(x) OVER (ORDER BY x % 0) AS m FROM wspec \
+        ORDER BY x LOOP \
+        INSERT INTO out_wspec VALUES (r.x, r.m); END LOOP; END;";
+    eng.register(sql).unwrap();
+    eng.call("p_wspec", &[]).unwrap();
+    let got = eng
+        .ex
+        .query("SELECT a, b FROM out_wspec ORDER BY a", &BindMap::new())
+        .unwrap()
+        .fetch_many(10);
+    assert_eq!(
+        got,
+        vec![
+            vec![SpinValue::Int(1), SpinValue::Int(1)],
+            vec![SpinValue::Int(2), SpinValue::Int(3)],
+            vec![SpinValue::Int(3), SpinValue::Int(6)],
+        ]
+    );
+}
+
+#[test]
+fn should_reject_variable_divisor_inside_window_spec() {
+    // 规约内变量除数无法证明 ≠0：绑定形态不可用 → 显式 BIZ-0136，
+    // 不静默回落内核 NULL 语义。
+    let mut eng = engine();
+    eng.ex
+        .execute("CREATE TABLE wspec2(x BIGINT)", &BindMap::new())
+        .unwrap();
+    eng.ex
+        .execute("INSERT INTO wspec2 VALUES (1),(2)", &BindMap::new())
+        .unwrap();
+    let sql = "CREATE PROCEDURE p_wrej IS \
+        d NUMBER; BEGIN \
+        SELECT SUM(x) OVER (ORDER BY x % d) INTO d FROM wspec2; END;";
+    let error = eng.register(sql).unwrap_err();
+    assert_eq!(error.code.0, "BIZ-0136", "{error:?}");
+}
+
+#[test]
 fn should_reject_aggregate_operand_with_variable_divisor_e2e() {
     // unsafe 操作数 + 不可判定除数 → 显式 BIZ-0136，不静默分歧
     // （内核 % 零模=NULL vs MOD(n,0)=n 口径不同，必须 fail-loud）。
