@@ -146,20 +146,110 @@ fn qualified_name(toks: &[TokenWithSpan], i: usize) -> usize {
     j
 }
 
-/// 主元位置上的关键字形态：常量、`CASE…END`、`CAST(…)` 等括号关键字函数。
+/// 主元位置上的关键字形态：常量、`CASE…END`、以及通用
+/// **Keyword + `(` 调用形态**（六轮复审阻断 2：COALESCE 等 Keyword
+/// 函数名不再枚举——漏认会让 `(` 实参组被当成独立主元、注入派生表
+/// 产生非法 SQL）。排除集是子句/构造关键字：其后的 `(` 不是实参表
+/// （`EXISTS (sub)`、`IN (…)`、`SELECT (…)`、窗口 `OVER (…)` 等）。
 fn keyword_primary(text: &str, toks: &[TokenWithSpan], i: usize) -> Option<usize> {
     let w = word(text, &toks[i]);
     match w.as_str() {
         "NULL" | "TRUE" | "FALSE" => Some(i + 1),
         "CASE" => match_case_end(text, toks, i),
-        "CAST" | "EXTRACT" | "TRIM" | "SUBSTRING" | "POSITION" | "OVERLAY" | "INTERVAL"
-            if matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen)) =>
-        {
+        w if KEYWORD_NON_CALL.contains(&w) => None,
+        _ if matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen)) => {
             match_paren(toks, i + 1)
         }
         _ => None,
     }
 }
+
+/// Keyword + `(` 通用主元规则的排除集：子句/构造关键字——其后的 `(`
+/// 不是函数实参表，按调用形态吞并会把子句边界/谓词构造误判为操作数。
+const KEYWORD_NON_CALL: &[&str] = &[
+    "SELECT",
+    "WITH",
+    "FROM",
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "BY",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "MINUS",
+    "INTERSECT",
+    "EXCEPT",
+    "SET",
+    "VALUES",
+    "INTO",
+    "UPDATE",
+    "DELETE",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "OUTER",
+    "CROSS",
+    "NATURAL",
+    "LATERAL",
+    "ON",
+    "USING",
+    "AS",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "FETCH",
+    "FOR",
+    "WINDOW",
+    "PARTITION",
+    "OVER",
+    "FILTER",
+    "WITHIN",
+    "EXISTS",
+    "IN",
+    "IS",
+    "BETWEEN",
+    "LIKE",
+    "ILIKE",
+    "SIMILAR",
+    "ESCAPE",
+    "AND",
+    "OR",
+    "NOT",
+    "DISTINCT",
+    "ALL",
+    "ANY",
+    "SOME",
+    "ASC",
+    "DESC",
+    "NULLS",
+    "FIRST",
+    "LAST",
+    "ROWS",
+    "RANGE",
+    "GROUPS",
+    "UNBOUNDED",
+    "PRECEDING",
+    "FOLLOWING",
+    "CURRENT",
+    "EXCLUDE",
+    "TIES",
+    "OTHERS",
+    "BOTH",
+    "LEADING",
+    "TRAILING",
+    "COLLATE",
+    "AT",
+    "ZONE",
+    "RETURNING",
+    "CONNECT",
+    "START",
+    "INTERVAL",
+];
 
 /// `::type` 后缀（如 `x::varchar`、`x::decimal(18,2)`）并入主元。
 fn maybe_typecast(toks: &[TokenWithSpan], mut j: usize) -> Option<usize> {
@@ -301,6 +391,20 @@ mod tests {
         assert_eq!(
             rewrite_concat("SELECT 1 || 2 FROM t"),
             "SELECT concat(1, 2) FROM t"
+        );
+    }
+}
+
+#[cfg(test)]
+mod keyword_primary_tests {
+    use super::*;
+
+    #[test]
+    fn should_treat_keyword_call_as_concat_operand() {
+        // Keyword+LParen 通用主元：COALESCE 等 Keyword 函数名不再枚举
+        assert_eq!(
+            rewrite_concat("SELECT coalesce(a, b) || 'x' FROM t"),
+            "SELECT concat(coalesce(a, b), 'x') FROM t"
         );
     }
 }

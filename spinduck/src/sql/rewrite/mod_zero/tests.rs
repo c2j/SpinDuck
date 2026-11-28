@@ -238,3 +238,68 @@ fn should_not_bind_window_function_operand_itself() {
         "SELECT SUM(x) OVER () % 2 FROM t"
     );
 }
+
+// ── 六轮复审阻断：mod() 混合链 + Keyword 主元 ──
+
+#[test]
+fn should_chain_mod_call_as_left_operand_of_percent() {
+    // `mod(x, 2) % 0`：mod() 是完整左操作数继续外层 % 链（旧实现命中
+    // mod_call_span 后跳过闭括号，外层 % 漏改写 → 静默 NULL）。
+    // % 0 返回被除数 = mod(x,2) 的绑定形态再被零模守卫包一层。
+    let inner = bound("x", "2");
+    assert_eq!(
+        rewrite_mod_zero("SELECT mod(x, 2) % 0").unwrap(),
+        format!("SELECT {}", bound(&inner, "0"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT mod(x, 2) % 3").unwrap(),
+        format!("SELECT {}", bound(&inner, "3"))
+    );
+}
+
+#[test]
+fn should_apply_unsafe_split_to_mod_call_chain() {
+    // 混合链位置 unsafe/字面量分流照常：聚合 mod 调用 + 变量除数 → BIZ-0136
+    let err = rewrite_mod_zero("SELECT mod(count(*), 2) % v FROM t").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136", "{}", err.message);
+    // 聚合 mod 调用 + 零字面量 → 退化为被除数（count(*) % 2 的内核形态）
+    assert_eq!(
+        rewrite_mod_zero("SELECT mod(count(*), 2) % 0 FROM t").unwrap(),
+        "SELECT count(*) % 2 FROM t"
+    );
+}
+
+#[test]
+fn should_chain_mod_call_inside_over_spec() {
+    // 规约内同口径：mod(x,2) % 0 → x % 2（%0 内联折叠被除数）
+    assert_eq!(
+        rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY mod(x, 2) % 0) FROM t").unwrap(),
+        "SELECT SUM(x) OVER (ORDER BY x % 2) FROM t"
+    );
+    // 非零/NULL 字面量除数 → 原生 % 保留
+    assert_eq!(
+        rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY mod(x, 2) % 3) FROM t").unwrap(),
+        "SELECT SUM(x) OVER (ORDER BY x % 2 % 3) FROM t"
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY mod(x, 2) % NULL) FROM t").unwrap(),
+        "SELECT SUM(x) OVER (ORDER BY x % 2 % NULL) FROM t"
+    );
+    // 变量除数 → BIZ-0136
+    let err = rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY mod(x, 2) % v) FROM t").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136", "{}", err.message);
+}
+
+#[test]
+fn should_treat_keyword_call_as_complete_primary() {
+    // COALESCE 是 Keyword 词元：Keyword+LParen 通用主元规则。旧枚举漏认 →
+    // `(x, 0)` 被当 % 左操作数、实参括号组注入派生表 → 非法 SQL。
+    assert_eq!(
+        rewrite_mod_zero("SELECT coalesce(x, 0) % 0").unwrap(),
+        format!("SELECT {}", bound("coalesce(x, 0)", "0"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT coalesce(x, 0) % 3").unwrap(),
+        format!("SELECT {}", bound("coalesce(x, 0)", "3"))
+    );
+}

@@ -480,3 +480,84 @@ fn should_reject_infix_mod_with_unary_plus_operand() {
          x NUMBER; BEGIN x := 7 mod +3; RETURN x; END;",
     );
 }
+
+#[test]
+fn should_chain_mod_call_into_outer_percent_zero() {
+    // 六轮复审阻断 1：`mod(x, 2) % 0` 混合链——mod() 是完整左操作数
+    // 继续外层 % 链；% 0 返回被除数 = mod(x,2)。wmix (1,2,3) → 1,0,1。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE wmix(x BIGINT)",
+        "INSERT INTO wmix VALUES (1),(2),(3)",
+        "CREATE TABLE out_mix(a BIGINT, b BIGINT)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let sql = "CREATE PROCEDURE p_mix IS BEGIN \
+        FOR r IN SELECT x, mod(x, 2) % 0 AS m FROM wmix ORDER BY x LOOP \
+        INSERT INTO out_mix VALUES (r.x, r.m); END LOOP; END;";
+    eng.register(sql).unwrap();
+    eng.call("p_mix", &[]).unwrap();
+    let got = eng
+        .ex
+        .query("SELECT a, b FROM out_mix ORDER BY a", &BindMap::new())
+        .unwrap()
+        .fetch_many(10);
+    assert_eq!(
+        got,
+        vec![
+            vec![SpinValue::Int(1), SpinValue::Int(1)],
+            vec![SpinValue::Int(2), SpinValue::Int(0)],
+            vec![SpinValue::Int(3), SpinValue::Int(1)],
+        ]
+    );
+}
+
+#[test]
+fn should_chain_mod_call_into_outer_percent_inside_window_spec() {
+    // 规约内同口径：`mod(x,2) % 0` → `x % 2`；ORDER BY 键 1,0,1——
+    // x=2 先累计（m=2），x=1/x=3 同键 peer 组共享帧（m=2+1+3=6）→
+    // x 序输出 m = 6,2,6。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE wmix2(x BIGINT)",
+        "INSERT INTO wmix2 VALUES (1),(2),(3)",
+        "CREATE TABLE out_mix2(a BIGINT, b BIGINT)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let sql = "CREATE PROCEDURE p_mix2 IS BEGIN \
+        FOR r IN SELECT x, SUM(x) OVER (ORDER BY mod(x, 2) % 0) AS m \
+        FROM wmix2 ORDER BY x LOOP \
+        INSERT INTO out_mix2 VALUES (r.x, r.m); END LOOP; END;";
+    eng.register(sql).unwrap();
+    eng.call("p_mix2", &[]).unwrap();
+    let got = eng
+        .ex
+        .query("SELECT a, b FROM out_mix2 ORDER BY a", &BindMap::new())
+        .unwrap()
+        .fetch_many(10);
+    assert_eq!(
+        got,
+        vec![
+            vec![SpinValue::Int(1), SpinValue::Int(6)],
+            vec![SpinValue::Int(2), SpinValue::Int(2)],
+            vec![SpinValue::Int(3), SpinValue::Int(6)],
+        ]
+    );
+}
+
+#[test]
+fn should_fold_zero_mod_after_keyword_call() {
+    // 六轮复审阻断 2：COALESCE 是 Keyword——Keyword+LParen 通用主元。
+    // `coalesce(null, 7) % 0` → 被除数 coalesce(null,7)=7。
+    let mut eng = engine();
+    let sql = "CREATE OR REPLACE FUNCTION f_kw RETURN NUMBER IS \
+         v NUMBER; BEGIN \
+         SELECT coalesce(null, 7) % 0 INTO v FROM sys_dummy; RETURN v; END;";
+    eng.register(sql).unwrap();
+    assert_eq!(
+        eng.call("f_kw", &[]).unwrap().return_value,
+        Some(SpinValue::Int(7))
+    );
+}

@@ -95,6 +95,20 @@ fn mod_spans(text: &str, toks: &[TokenWithSpan], spec: bool) -> Result<Vec<Span>
         }
         // `mod(` 函数调用：恰好两个实参 → 零守卫 CASE
         if is_mod_ident(&toks[i].token) && is_lparen(toks.get(i + 1)) {
+            // 混合链（六轮复审阻断 1）：`mod(x, 2) % 0` 中 mod() 是完整
+            // 左操作数、继续参与外层 % 链——直接命中 mod_call_span 会让
+            // i 跳到闭括号之后，外层 % 漏改写静默走内核 NULL。后随 `%`
+            // 时按链处理：operand_of 递归改写 mod 调用本体，unsafe/字面量
+            // 分流对新链位置照常适用。
+            if let Some(close) = match_paren(toks, i + 1) {
+                if is_percent(toks.get(close)) {
+                    if let Some(sp) = chain_span(text, toks, i, close, spec)? {
+                        out.push(sp.span);
+                        i = sp.next;
+                        continue;
+                    }
+                }
+            }
             if let Some(sp) = mod_call_span(text, toks, i, spec)? {
                 out.push(sp.span);
                 i = sp.next;
