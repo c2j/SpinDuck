@@ -6112,12 +6112,48 @@ G.margin.fn / PR.hoist 的守护版）。
 - 全量门禁：fmt / clippy -D warnings / `cargo test --features cli`
   全绿（797 lib + 全部集成）；`cargo audit` 按 CI 豁免清单通过。
 
-### 已知约束登记
+### 四轮复审阻断：聚合/窗口/子查询操作数不得入派生表（修复 `dd17640`）
+
+三轮"通过"结论撤回：外部复审在 `620cdd6` 复现三例（我方独立复现确认），
+绑定形态 `(SELECT … FROM (SELECT a,b) t)` 把操作数移出外层行/组上下文：
+
+- `SELECT x, COUNT(*) % 2 … GROUP BY x`：COUNT(*) 进无 FROM 派生表变
+  单行计数 → 分组值静默错误（外部复审给出参照与旧值逐组对照）；
+- `SELECT COUNT(*) % 2 FROM nums`：结果基数从一行变基表行数；
+- `SELECT SUM(x) OVER () % 2`：窗口函数进派生表 → KERNEL-0010。
+
+修复（`mod_zero/operand.rs`，自 mod_zero.rs 拆出）：操作数在**改写前**
+原文上判定 unsafe（DuckDB 1.5.5 聚合名集后随 lparen / OVER /
+`( SELECT|WITH` 子查询，保守方向只偏拒绝）；`extend_postfix` 把
+`OVER [名][(规约)]`/`FILTER (…)`/`WITHIN GROUP (…)` 粘合进主元——
+`primary_end` 不识别后缀时 `OVER ()` 空括号会错位成为 `%` 左操作数。
+fold 与 ast.rs MOD 分支同口径分流：
+
+- unsafe + 除数字面量 `0` → 整式退化为被除数（`MOD(n,0)=n` 精确）；
+- unsafe + 非零数值/NULL 字面量 → 不改写走内核原生 `%`（b≠0 两口径
+  一致，NULL 除数两侧皆得 NULL）；
+- unsafe + 其余除数（变量/表达式/不可判定）→ **显式 BIZ-0136**，
+  不静默（内核 `%` 零模=NULL vs `MOD(n,0)`=n 口径不同，必须 fail-loud）。
+
+`literal_class` 修复：Tokenizer 尾随 `Eof` 词元曾使分类恒 `Other`
+（剥括号判定另有 `match_paren` 返回"后一个下标"的 off-by-one）。
+普通列/字面量/参数/算术操作数的绑定改写不变（四轮已实测口径保持）。
+
+守护：`guard_pl_mod_reject.rs` 19→23（分组 COUNT 值、无分组 COUNT
+基数、`OVER (ORDER BY x)` 窗口逐值、变量除数 BIZ-0136 e2e）；
+`mod_zero` 单测 21（unsafe 分流全形态 + 长链线性保持）。
+
+### 已知约束登记（更正）
 
 1. **依赖 DuckDB 对 FROM 派生表外层列引用的非标准宽容**：绑定形态
    `(SELECT … FROM (SELECT acc AS a, b AS b) t)` 的内层 `SELECT acc, b`
    可引用外层查询列——标准 SQL 需 LATERAL，实测 DuckDB 1.5.5 接受。
    内核 pin 1.5.5，升级走 V6 门禁复评。
-2. **聚合上下文 fail-loud**：`mod(sum(x), …)` / 无 FROM 聚合实参经
-   绑定形态后，内层 `SELECT sum(x)` 无 FROM → 列未绑定，内核报错
-   （fail-loud，非静默错误值）。
+2. **聚合/窗口/子查询操作数**（四轮修复后口径）：unsafe 操作数按除数
+   可证明性分流——字面量 0 退化被除数、非零数值/NULL 字面量走内核
+   原生 `%`、其余显式 BIZ-0136；不再"fail-loud 交给内核报错"，而是
+   改写层显式判定。`min(a,b)`/`max(a,b)` 标量多参形态按聚合名误判
+   unsafe（方向只偏拒绝/原生 `%`，不产错误改写），已知取舍。
+3. **窗口规约内的 `%` 不改写**：`OVER (…)` 后缀整体跳过扫描（后缀内
+   表达式留在原上下文，内核 `%` 零模=NULL 与 MOD 口径的边界分歧在
+   该位置不展开——窗口规约内 MOD(n,0) 语义按内核口径）。
