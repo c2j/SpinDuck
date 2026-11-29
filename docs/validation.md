@@ -6408,3 +6408,30 @@ fold 与 ast.rs MOD 分支同口径分流：
   `1::BIGINT(10)`/`1::INT(4)` → BIZ-0136；EXECUTE IMMEDIATE
   分层口径 BIZ-0061×2 + BIZ-0136×1）。红→绿实测：修复前安全
   路径产物 `(SELECT x, 1::BIGINT(10))` 原样嵌入绑定形态。
+
+### 十二轮复审核销：矩阵⑦非复现 + ②③上游边界逐格（守护 `654160a`）
+
+- **矩阵⑦（`9 % 0.04::DECIMAL(3, 1)`）不可复现为 NULL**：复审称
+  `20aeeaa` 返回 NULL、`f4e9c61` 返回 9。本仓双 head 实测
+  （#69 `20aeeaa` 与 #70 rebase 后同码）`register+call` 均返回
+  `Decimal(90,38,1)`=9.0；`COUNT(*)` unsafe 格 Int(3)；窗口规约
+  spec 格累计和 1,3,6。分析佐证：`rewrite_mod_zero` 对该输入的
+  产物在两版本间**逐字节一致**（安全路径绑定形态；20aeeaa 唯一
+  行为差是拒绝非法 typemod，`DECIMAL(3,1)` 合法不触发）——代码
+  路径可证等价，疑为复审 harness 环境差异。已补永久守护
+  `should_fold_legal_decimal_typemod_zero_divisor_like_gaussdb`
+  （四格）+ literal_class `(3,1)`/`(3, 1)` → Zero 单测钉住。
+- **②③改写层已全覆盖，上游截断为唯一残余**：`DOUBLE PRECISION`
+  在全族表不收参数组（`_ => false`）、重复参数组毒化空 vec 全族
+  非法、`operand_of` 总检 + unsafe 分支均 BIZ-0136——单测与
+  动态 SQL 通道 e2e 已钉。静态 PL 通道 `::DOUBLE PRECISION(10)`/
+  `T(p)(q)` 被 ogsql PL 解析截断 `sql_text`（止于非法 `(`，
+  `tokens_to_raw_string(start_pos, dml_end_pos)`），SELECT INTO
+  通道被 `SqlFormatter` 有损规整——**改写层不可见属上游有损解析**
+  （AGENTS §1 只记录；`Parser::parse` 的内部 errors 在
+  `register_named_uncached` 不检查，属存量容忍行为，改动面超出
+  本 PR）。建议向 ogsql-parser 上游提 issue：PL DML sql_text 截断
+  + parse error 容忍静默注册。
+- 守护：`guard_pl_mod_reject.rs` 38 例（+1 矩阵⑦四格）、`mod_zero`
+  单测 48；红→绿说明：矩阵⑦守护为先验绿的回归锁（行为本就正确），
+  非修复转绿。
