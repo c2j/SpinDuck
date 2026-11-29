@@ -1,7 +1,7 @@
 # SpinDuck 集合化差距报告：论文调研与探针验证
 
 > **日期**：2026-11-29 复跑（第 3 版：按 `docs/performance-optimization/docs/papers/` 收集的论文逐篇补齐案例并评估）
-> **被测**：`spinduck 0.4.0`，`git_head=1aabe06`（`spinduck/src` 无未提交改动；权威值见 `golden/paper_set_oriented_probes/reports/run_env.txt`）
+> **被测**：`spinduck 0.4.0`，`git_head=6569315`（`spinduck/src` 无未提交改动；权威值见 `golden/paper_set_oriented_probes/reports/run_env.txt`）
 > **范围**：游标循环及循环内逻辑 → 集合化 SQL 的**可转换面**，以及论文案例暴露出的解释器正确性问题。
 > 不含性能；参照列为手写期望 SQL（已修复项的参照值经 openGauss 5.0.0 A 模式实测对照），没有 GaussDB 侧全量探针跑组。
 > **证据**：探针包 `golden/paper_set_oriented_probes/`，复现命令
