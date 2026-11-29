@@ -522,3 +522,32 @@ fn should_bind_pl_scalar_in_union_outer_limit() {
         "外层 LIMIT 的 s 按 PL 变量绑定（LIMIT 9 不截断两行）"
     );
 }
+
+/// 注：括号 VALUES 兄弟分支的名字解析守护在 rewrite_tokens 单元层
+/// （transform_tests::should_open_query_frame_for_parenthesized_values_branch）——
+/// `… UNION ALL (VALUES(s))` 语句形态整体被 M2 编译器 ENG-0022 挡住
+/// （gap report 已登记），端到端不可达。
+
+/// 十轮阻断 2：集合操作输出别名作用域——首支 `AS s` 是集合结果列名，
+/// 集合尾 ORDER BY s 保留（输出列引用），LIMIT s 绑 PL 标量
+/// （修复前 ORDER BY 被改写成 $v_s → DuckDB 拒参数进 ORDER BY；
+/// openGauss A 返回 5,9）。
+#[test]
+fn should_keep_set_output_alias_in_union_order_by() {
+    let ddl = ["CREATE TABLE result_so(v INTEGER)"];
+    let sql = "CREATE OR REPLACE PROCEDURE prc_so(s IN NUMBER) IS \
+        BEGIN \
+        DELETE FROM result_so; COMMIT; \
+        INSERT INTO result_so(v) \
+          SELECT 5 AS s UNION ALL SELECT s FROM sys_dummy \
+          ORDER BY s LIMIT s; \
+        COMMIT; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    eng.call("prc_so", &[SpinValue::Int(9)]).unwrap();
+    assert_eq!(
+        rows_text(&eng, "SELECT v FROM result_so ORDER BY v"),
+        vec!["5", "9"],
+        "ORDER BY s 按集合输出列名解析，LIMIT s 按 PL 标量绑定"
+    );
+}

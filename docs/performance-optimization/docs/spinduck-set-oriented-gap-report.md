@@ -3,7 +3,7 @@
 > **日期**：2026-11-29 复跑（第 3 版：按 `docs/performance-optimization/docs/papers/` 收集的论文逐篇补齐案例并评估）
 > **被测**：`spinduck 0.4.0`，`git_head=c73ffaa`（`spinduck/src` 无未提交改动；权威值见 `golden/paper_set_oriented_probes/reports/run_env.txt`）
 > **范围**：游标循环及循环内逻辑 → 集合化 SQL 的**可转换面**，以及论文案例暴露出的解释器正确性问题。
-> 不含性能；没有 GaussDB 参照侧。
+> 不含性能；参照列为手写期望 SQL（已修复项的参照值经 openGauss 5.0.0 A 模式实测对照），没有 GaussDB 侧全量探针跑组。
 > **证据**：探针包 `golden/paper_set_oriented_probes/`，复现命令
 > `bash golden/paper_set_oriented_probes/run_probes.sh`（约 3 分钟）。逐探针明细见包内 `REPORT.md` 与 `reports/`。
 
@@ -336,8 +336,10 @@ SQL 通道经 `[patterns] mod_zero_returns_dividend` 改写同口径；X4.pct / 
 
 ## 10. 局限
 
-- 没有 GaussDB 参照侧。§6.4 里“应该怎样”的说法是按 Oracle/PL/SQL 的通常规则讲的，没有在真机上对照。
-- 参照列只覆盖 10 个探针，7 个的参照是我手写的 SQL，可能写错——`margin` 的参照我写错过一次，
+- 没有 GaussDB 侧全量探针跑组——参照列是手写期望 SQL；其中已修复项的参照值
+  已在 openGauss 5.0.0 A 模式容器实测对照（V60/V61 各节），但其余参照列
+  未逐条上真机。§6.4 里“应该怎样”的说法是按 Oracle/PL/SQL 的通常规则讲的。
+- 参照列只覆盖 11 个探针，7 个的参照是我手写的 SQL，可能写错——`margin` 的参照我写错过一次，
   修正后与 Off 一致。
 - Aggify 图 1、图 2 是按正文重构的；DBridge、QBS、Sloth 的案例是应用侧 Java，库侧写法是我的改写。
 - `UnsupportedControlFlow` 只给出第一道门的拒因，论文案例过了第一道门之后还会撞上什么，没有逐个追。

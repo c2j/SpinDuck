@@ -190,6 +190,36 @@ fn should_switch_query_term_for_values_branch_in_union() {
 }
 
 #[test]
+fn should_open_query_frame_for_parenthesized_values_branch() {
+    // 十轮阻断：括号包裹的 VALUES/TABLE 兄弟分支必须开查询帧——
+    // `… UNION ALL (VALUES(s))` 的 VALUES 词元须处于查询域，
+    // 消费兄弟待决切换查询项，PL 标量 s 正常绑定 $v_s
+    // （旧实现 lparen_opens_query 只认 SELECT/WITH，VALUES(s)
+    //  被左支别名 s 遮蔽未替换 → 运行期 KERNEL-0010）。
+    let u = rewrite_tokens(
+        "SELECT s_suppkey FROM supplier s UNION ALL (VALUES(s)) LIMIT s",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("VALUES($v_s)"), "{}", u.text);
+    assert!(u.text.contains("LIMIT $v_s"), "{}", u.text);
+}
+
+#[test]
+fn should_keep_set_output_alias_in_union_order_by() {
+    // 十轮阻断：集合操作输出别名作用域——首支 `AS s` 是集合结果
+    // 列名：集合尾 ORDER BY 可见（保留 s），兄弟分支与 LIMIT
+    // 表达式域不可见（s 绑 PL 标量 $v_s——LIMIT 不接受列引用）。
+    let u = rewrite_tokens(
+        "SELECT 5 AS s UNION ALL SELECT s FROM sys_dummy ORDER BY s LIMIT s",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("ORDER BY s LIMIT $v_s"), "{}", u.text);
+    assert!(u.text.contains("SELECT $v_s FROM sys_dummy"), "{}", u.text);
+}
+
+#[test]
 fn should_switch_query_term_for_table_branch_in_union() {
     // TABLE 兄弟分支同口径：`UNION ALL TABLE t2` 切换查询项后，
     // 左支别名对分支后续词元不可见（ORDER BY 不终止查询项，别名

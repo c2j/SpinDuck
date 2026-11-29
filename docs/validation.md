@@ -6029,7 +6029,9 @@ G.margin.fn / PR.hoist 的守护版）。
     `LIMIT`/`OFFSET`/`FETCH` 终止子句结束最内层查询项（栈条目
     `ended` 标记、保留占位——`LIMIT 1 OFFSET 2` 连写不重复结束
     父项；ORDER BY 不在此列，集合查询的 ORDER BY 仍处查询项内
-    别名须可见）、`(` 帧按 `qdepth` 截断回卷；可见性不变式 =
+    别名须可见）、`(` 帧按 `gdepth`（括号嵌套深度）截断回卷——
+    弹出帧内开出的全部查询项，含栈深未增长的集合兄弟替换项；
+    可见性不变式 =
     **定义查询项 + 嵌套祖先项**可见（ended 项除外）。内层/兄弟/
     文本后继块定义的别名**不泄漏**：
     - 六轮阻断 2：`(SELECT COUNT(*) FROM supplier s)` 的 s 曾整句
@@ -6053,6 +6055,24 @@ G.margin.fn / PR.hoist 的守护版）。
       KERNEL-0010；VALUES/TABLE 现与 SELECT/WITH 同口径开新查询项
       （消费待决弹出现行项压新项），兄弟分支互不可见、PL 变量正常
       绑定；
+    - 十轮阻断 1：括号包裹的集合兄弟 `(VALUES(s))`/`(TABLE t)` 不开
+      查询帧——`lparen_opens_query` 只认 SELECT/WITH，帧内 VALUES
+      词元不处查询域 → 不切项、左支别名遮蔽 PL 标量（单元级产物
+      `VALUES(s)` 未替换；e2e 形态被 M2 ENG-0022 挡住不可达，守护
+      在 rewrite_tokens 层）；VALUES/TABLE 现同列查询帧首词；
+    - 十轮阻断 2：集合操作**输出别名作用域**——首支 select 列表
+      `AS s` 是集合结果列名：`SELECT 5 AS s UNION ALL SELECT s FROM
+      sys_dummy ORDER BY s LIMIT s` 修复前 `ORDER BY s` 被改写成
+      `$v_s`（DuckDB 拒参数进 ORDER BY，参照返回 5,9）。实现：
+      非 FROM 域 `AS`+Ident 先记为当前查询项输出别名候选，集合
+      成立（UNION/MINUS/INTERSECT/EXCEPT 首次作用，`SetFormed`
+      事件）时按**集合 id** 提升为 `SetOutputs`——成员分支体内
+      不可见（兄弟隔离不回退）、集合尾 ORDER BY（成员 `body_done`）
+      与 `)` 回卷后的外层上下文可见、LIMIT/OFFSET/FETCH 表达式域
+      整体抑制（`outputs_off`——LIMIT 不接受列引用，`LIMIT s` 的
+      s 只能是 PL 标量）；集合 id 按括号层延续（`level_set` 兜底
+      `a UNION (b) UNION c` 栈空跨帧），ORDER BY 仅在集合本层
+      gdepth 生效（括号成员自身 ORDER BY 不触发集合尾）；
     相关子查询引用祖先别名保持（`should_keep_ancestor_alias_visible_
     inside_subquery`）。表名**不登记**——裸表名在表达式里是整行
     结构体（C0 守护实测）。
@@ -6091,7 +6111,7 @@ G.margin.fn / PR.hoist 的守护版）。
 
 ### 守护与探针证据
 
-- `tests/guard/guard_sql_name_resolution.rs`（17 例）：G.late（别名遮蔽）/
+- `tests/guard/guard_sql_name_resolution.rs`（18 例）：G.late（别名遮蔽）/
   C0（参数名=表名）/ D0（列别名=变量）/ X2（INSERT 列清单）/ D1 /
   G.margin.fn+PR.hoist（DATE 键集翻页）/ SUBSTRING FROM /
   IS NOT DISTINCT FROM / CAST…AS Keyword 回归 /
@@ -6100,17 +6120,23 @@ G.margin.fn / PR.hoist 的守护版）。
   UNION 兄弟分支别名互不抑制（七轮阻断 1，参照 1,9）/
   CTE 体不被主查询别名抑制（七轮阻断 2，参照 x=9,n=2）/
   派生表内层别名不外泄（七轮口径守护）/ 正向 CTE 引用早期 CTE 名保持 /
-  UNION 外层 LIMIT 的 PL 标量绑定（八轮阻断，参照 result={1,2}）。
-- `rewrite_tokens` 单测 +2（九轮阻断）：`should_switch_query_term_
+  UNION 外层 LIMIT 的 PL 标量绑定（八轮阻断，参照 result={1,2}）/
+  集合输出别名在 UNION ORDER BY 保留 + LIMIT 绑 PL 标量（十轮阻断 2，
+  参照 5,9）。
+- `rewrite_tokens` 单测 +4（九/十轮阻断）：`should_switch_query_term_
   for_values_branch_in_union`（`VALUES(s)`/`LIMIT s` → `$v_s`）、
   `should_switch_query_term_for_table_branch_in_union`（TABLE 分支
-  ORDER BY 别名不可见）。
+  ORDER BY 别名不可见）、`should_open_query_frame_for_parenthesized_
+  values_branch`（`(VALUES(s))` 括号帧，十轮阻断 1）、
+  `should_keep_set_output_alias_in_union_order_by`（输出别名作用域，
+  十轮阻断 2）。
 - 探针复跑（`run_probes.sh`）：`converted_ba=6` 不回退；
   C0.fn/D0.fn/X2/G.service(.fn)/G.ship/G.global(.fn) KERNEL-0011→ok；
   **G.late/G.margin.fn/PR.hoist ERR→OK**；off_err 16→10（余下均为预期
-  拒绝/已知缺口：BIZ-0126×4、ENG-0026、X.dual、query 通道 UDF、
-  dbms_sql）；oracle EQ 10→**11/11 全 EQ**；off_vs_expect 全 PASS；
-  6 份已解决缺口 evidence 文件移除。
+  拒绝/已知缺口：BIZ-0126×4（X4.mod/retmod/modsql/lit）、ENG-0026
+  （FR.d）、X.dual、query 通道 UDF×2（B1.q/D5.q）、dbms_sql（D3）、
+  X1.plan 裸名跨文件顺序敏感 KERNEL-0011）；oracle EQ 10→**11/11 全 EQ**；
+  off_vs_expect 全 PASS；6 份已解决缺口 evidence 文件移除。
 - 全量门禁：fmt / clippy -D warnings / `cargo test --features cli`
   全绿（75 套件，lib 797）。
 
@@ -6323,3 +6349,30 @@ fold 与 ast.rs MOD 分支同口径分流：
   `mod_zero` 单测 42（cast 零性分类矩阵 + 多词类型链改写形态）。
   红→绿实测：修复前 `0.4::INTEGER` 判 NonZero、`DOUBLE PRECISION`
   只消费 DOUBLE 一词。
+
+### 九轮复审阻断：typemod 合法性 + 上游多词类型核实（修复 `f4e9c61`）
+
+- **阻断（非法 typemod 静默分类）**：`type_suffix_at`/`literal_class`
+  对带参数组的类型名不做合法性判定——`0.4::DECIMAL(0,0)`、
+  `1::BIGINT(10)`、`0.4::DOUBLE PRECISION(10)` 等 openGauss 全部
+  报错的非法 typemod 被静默分类（Zero 会丢弃除数文本、掩盖内核
+  类型错误）。修复：`TypeSuffix.scale` → `params: Option<Vec<i64>>`
+  （参数组存在性与整数序列分开表达，空组/非整数/悬空逗号/重复参数组
+  一律畸形）+ `typemod_legal`（openGauss 口径：DECIMAL/NUMERIC 收
+  `(p[,s])` 1≤p≤1000、0≤s≤p；FLOAT/REAL 收单参 1..=53，p>24 双精度
+  界；其余类型不收参数组）——非法 → `LitClass::Other` → unsafe/spec
+  分流显式 BIZ-0136，不再让 Zero/NonZero 分类作用于非法 cast。
+  FLOAT(p) 保值判定按精度分族（p>24 用双精度下溢界）。
+- **上游边界核实（登记，不动手）**：派单怀疑 `1::DOUBLE PRECISION % 0`
+  在 ogsql-parser 解析失败——实测 `parse_sql`+`format` 对
+  `::DOUBLE PRECISION` **正常往返**（多词类型 SQL 通道 e2e 已绿）；
+  真正的上游边界是 PL **表达式**通道的 `::` cast（归 ENG-0026 既有
+  缺口，与 FR.d 同类）。多词消费逻辑由 `mod_zero` 合成词元单测钉住
+  （`type_suffix_at` 多词+参数组合，不经 ogsql 解析）。
+- 守护：`mod_zero` 单测 47（+5：非法 typemod 矩阵 DECIMAL(0,0)/
+  DECIMAL(1001,0)/DECIMAL(10,11)/BIGINT(10)/DOUBLE PRECISION(10)
+  → Other→BIZ-0136、合法边界 DECIMAL(1000,1000)/FLOAT(53) 保持
+  分类、FLOAT(p>24) 下溢界、合成词元多词类型链）；`guard_pl_
+  mod_reject.rs` 35 例（+2 e2e：`mod(x,2)::DOUBLE PRECISION % 0`
+  混合链、非法 typemod 三例显式拒绝）。红→绿实测：修复前非法
+  typemod 被静默分类。

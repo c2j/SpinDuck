@@ -8,9 +8,10 @@
 //! - `AS` 之后的别名定义（单词元；D0/sudf_8：列别名与局部变量同名）；
 //! - `INTO 表名 (` 的列清单括号域（X2：列名与循环变量同名）。
 
+use super::name_collect::CollectedNames;
 use super::scope::{
     from_is_distinct_operator, lparen_opens_query, next_is_into_col_paren,
-    qualified_table_chain_end, AliasScopes, ParenFrame, QueryScope,
+    qualified_table_chain_end, AliasScopes, ParenFrame, QueryScope, SetOutputs,
 };
 use ogsql_parser::token::{Token, TokenWithSpan};
 
@@ -23,6 +24,9 @@ pub(super) enum GuardAction {
 
 pub(super) struct SqlNameGuard {
     aliases: AliasScopes,
+    /// 集合操作输出别名 → 集合 id 集合（首支 AS 名；集合尾 ORDER BY
+    /// 与外层上下文可见，成员体/LIMIT 域不可见——十轮阻断）
+    set_outputs: SetOutputs,
     in_from: bool,
     expect_table: bool,
     alias_armed: bool,
@@ -42,9 +46,10 @@ pub(super) struct SqlNameGuard {
 }
 
 impl SqlNameGuard {
-    pub(super) fn new(aliases: AliasScopes) -> Self {
+    pub(super) fn new(names: CollectedNames) -> Self {
         Self {
-            aliases,
+            aliases: names.aliases,
+            set_outputs: names.set_outputs,
             in_from: false,
             expect_table: false,
             alias_armed: false,
@@ -66,6 +71,16 @@ impl SqlNameGuard {
             return false;
         };
         self.scope.visible(scopes)
+    }
+
+    /// 集合输出别名在当前位置是否可见：不在 LIMIT/OFFSET/FETCH 表达式
+    /// 域，且无该集合的未完成成员项（成员分支体内/兄弟分支不可见；
+    /// 集合尾 ORDER BY 与 `)` 回卷后的外层上下文可见）。
+    fn set_output_visible(&self, lower: &str) -> bool {
+        let Some(sets) = self.set_outputs.get(lower) else {
+            return false;
+        };
+        self.scope.output_visible(sets)
     }
 
     /// 每词元喂一次；返回处置动作。
@@ -178,7 +193,8 @@ impl SqlNameGuard {
     fn feed_keyword(&mut self, sql_text: &str, tokens: &[TokenWithSpan], i: usize, word: &str) {
         let in_query = self.paren_q.last().map(|f| f.query).unwrap_or(true);
         if in_query {
-            self.scope.on_keyword(word);
+            // 返回值（SetFormed）只服务第一遍的输出别名提升，第二遍忽略
+            let _ = self.scope.on_keyword(word);
         }
         match word {
             "AS" => self.as_protect = true,
@@ -233,6 +249,9 @@ impl SqlNameGuard {
         if self.alias_visible(&word.to_ascii_lowercase()) {
             return GuardAction::Protect;
         }
+        if self.set_output_visible(&word.to_ascii_lowercase()) {
+            return GuardAction::Protect;
+        }
         if self.expect_table {
             // 表名：位置保护（裸表名在表达式里是整行结构体，不得替换）。
             // 限定名链 `name(.name)*` 的链段由 table_chain_until 逐词元
@@ -284,11 +303,13 @@ impl SqlNameGuard {
         let query = lparen_opens_query(tokens, sql_text, i);
         self.paren_q.push(ParenFrame {
             query,
-            qdepth: self.scope.depth(),
+            gdepth: self.scope.gdepth(),
+            outputs_off: self.scope.outputs_off(),
             in_from: self.in_from,
             expect_table: self.expect_table,
             alias_armed: self.alias_armed,
         });
+        self.scope.enter_group();
         self.in_from = false;
         self.expect_table = false;
         self.alias_armed = false;
@@ -299,7 +320,7 @@ impl SqlNameGuard {
     /// `)` 分支：弹帧回卷 FROM 状态与作用域栈深（帧内查询项全部弹出）。
     fn feed_rparen(&mut self) {
         if let Some(f) = self.paren_q.pop() {
-            self.scope.truncate(f.qdepth);
+            self.scope.close_group(f.gdepth, f.outputs_off);
             self.in_from = f.in_from;
             self.expect_table = f.expect_table;
             self.alias_armed = f.alias_armed;

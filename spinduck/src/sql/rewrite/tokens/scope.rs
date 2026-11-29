@@ -5,32 +5,41 @@
 use ogsql_parser::token::{Token, TokenWithSpan};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 括号帧：查询/表达式域标记 + 进入括号前的 FROM 状态快照（`)` 时回卷）。
+/// 括号帧：查询/表达式域标记 + 进入括号前的状态快照（`)` 时回卷）。
 /// 派生表子查询 `(SELECT … WHERE x = $v_p)` 必须**正常扫描**——组内 PL
 /// 变量仍要替换；快照回卷保证内层 WHERE/ORDER 等子句状态不泄漏到外层
 /// （`FROM (sub) x, t2` 的逗号分隔表因子依赖外层 in_from）。
+/// 帧内 LIMIT/OFFSET/FETCH 的输出别名抑制位同样回卷——帧内抑制不外泄。
 pub(super) struct ParenFrame {
-    /// 组内是查询（SELECT/WITH 开头）：组内 FROM 算子句
+    /// 组内是查询（SELECT/WITH/VALUES/TABLE 开头）：组内 FROM 算子句
     pub(super) query: bool,
-    /// 进入括号前的 QueryScope 栈深：`)` 时 truncate 回卷（弹出帧内
-    /// 开出的全部查询项——UNION 兄弟替换/pop 语义由 QueryScope 维护）
-    pub(super) qdepth: usize,
+    /// 进入括号前的括号嵌套深度：`)` 时按深度回卷 QueryScope——弹出
+    /// 帧内开出的全部查询项（含同栈深的集合兄弟替换项，见 QueryScope）
+    pub(super) gdepth: usize,
+    /// 进入括号前的输出别名抑制位（帧内 LIMIT/OFFSET/FETCH 置位，
+    /// `)` 恢复——帧内抑制域不外泄到外层集合尾）
+    pub(super) outputs_off: bool,
     pub(super) in_from: bool,
     pub(super) expect_table: bool,
     pub(super) alias_armed: bool,
 }
 
-/// `(` 是否开启**查询域**（组内首个有效词元是 SELECT/WITH）：决定组内的
-/// FROM 是否算查询子句 FROM。表达式括号（函数实参/算术组）内的 FROM 属于
+/// `(` 是否开启**查询域**（组内首个有效词元是 SELECT/WITH/VALUES/TABLE）：
+/// 决定组内的 FROM 是否算查询子句 FROM、VALUES/TABLE 是否开查询项。
+/// 表达式括号（函数实参/算术组）内的 FROM 属于
 /// `EXTRACT(… FROM …)`、`SUBSTRING(… FROM …)`、`TRIM(… FROM …)`、
-/// `OVERLAY(… FROM …)` 等函数语法，不是子句。
+/// `OVERLAY(… FROM …)` 等函数语法，不是子句；括号包裹的集合兄弟分支
+/// `(VALUES(…))`/`(TABLE t)` 同属查询域（十轮阻断）。
 pub(super) fn lparen_opens_query(tokens: &[TokenWithSpan], sql_text: &str, i: usize) -> bool {
     for t in tokens[i + 1..].iter() {
         match &t.token {
             Token::Comment(_) | Token::Hint(_) => continue,
             Token::Keyword(_) => {
                 let w = &sql_text[t.span.start..t.span.end];
-                return w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH");
+                return w.eq_ignore_ascii_case("SELECT")
+                    || w.eq_ignore_ascii_case("WITH")
+                    || w.eq_ignore_ascii_case("VALUES")
+                    || w.eq_ignore_ascii_case("TABLE");
             }
             _ => return false,
         }
@@ -132,16 +141,41 @@ fn prev_word_is(tokens: &[TokenWithSpan], sql_text: &str, i: usize, word: &str) 
 /// 外层同名 PL 变量 → 外层 `s` 未替换、运行期 KERNEL-0010）。
 pub(super) type AliasScopes = BTreeMap<String, BTreeSet<u64>>;
 
+/// 集合操作输出别名 → 所属集合 id 集合。输出名（首支 `AS` 别名）不是
+/// 表别名：只在**集合尾 ORDER BY 与外层上下文**可见，成员分支体内与
+/// LIMIT/OFFSET/FETCH 表达式域不可见（十轮阻断：`SELECT 5 AS s UNION
+/// ALL SELECT s FROM sys_dummy ORDER BY s LIMIT s` 的 ORDER BY s 须保留、
+/// LIMIT s 须绑 PL 标量）。
+pub(super) type SetOutputs = BTreeMap<String, BTreeSet<u64>>;
+
+/// 集合操作刚成立的事件：首个成员项携带本集合的全部输出别名候选
+/// （UNION/MINUS/INTERSECT/EXCEPT 首次作用于该查询项时产生；
+/// 同一集合链的后续集合算子不再产生——输出名只取首支）。
+pub(super) struct SetFormed {
+    /// 集合 id（QueryScope 内部分配，两遍同口径）
+    pub(super) set: u64,
+    /// 首支成员查询项 qid（其 select 列表 AS 别名即输出名）
+    pub(super) member: u64,
+}
+
 /// 栈内查询项条目：`ended` = 已被 LIMIT/OFFSET/FETCH 终止——其别名对
 /// 后续词元不可见，但条目保留占位：同一查询的 OFFSET/FETCH 不得再
 /// 重复结束父项（`LIMIT 1 OFFSET 2`、`OFFSET n ROWS FETCH NEXT m
 /// ROWS ONLY` 是合法连写；盲 pop 会把外层查询项弹掉）。
+/// `body_done` = 成员查询体已结束（集合尾 ORDER BY/LIMIT/OFFSET/FETCH
+/// 到达）——集合输出别名自此可见。`set` = 所属集合操作 id（None =
+/// 非集合成员）。`gdepth` = 开项时的括号嵌套深度（帧回卷按深度截断，
+/// 同栈深的兄弟替换项同样弹出）。
 struct TermEntry {
     qid: u64,
     ended: bool,
+    body_done: bool,
+    set: Option<u64>,
+    gdepth: usize,
 }
 
-/// 查询块作用域机：活动查询项（term）qid 栈 + 集合操作兄弟待决。
+/// 查询块作用域机：活动查询项（term）qid 栈 + 集合操作兄弟待决 +
+/// 集合输出别名可见性。
 ///
 /// 可见性不变式（V60 七轮复审）：别名在**定义查询项 + 嵌套祖先项**
 /// 可见；以下互不可见——
@@ -151,15 +185,35 @@ struct TermEntry {
 /// - CTE 体与主查询等文本后继块（七轮阻断 2：`WITH c AS (…) SELECT …
 ///   FROM c, supplier2 s` 的 CTE 体内 s 曾被主查询别名抑制）。
 ///
-/// 查询项 = SELECT/WITH 开启的查询块；`(` 查询帧本身不压栈（其内容
-/// 由内部 SELECT/WITH 各自开项），帧经 `qdepth` 截断回卷。
+/// 集合输出别名不变式（十轮阻断）：首支 `AS` 别名登记到**集合 id**
+/// （非成员 qid）——成员分支体内不可见（兄弟隔离不回退），集合尾
+/// ORDER BY 与 `)` 回卷后的外层上下文可见；LIMIT/OFFSET/FETCH 表达式
+/// 域整体抑制（LIMIT 不接受列引用，`LIMIT s` 的 s 只能是 PL 标量）。
+///
+/// 查询项 = SELECT/WITH/VALUES/TABLE 开启的查询块；`(` 查询帧本身不压
+/// 栈（其内容由内部查询关键字各自开项），帧经 `gdepth` 截断回卷。
 #[derive(Default)]
 pub(super) struct QueryScope {
     /// 查询项 qid 栈（栈顶 = 最内层项；别名可见范围 = 未 ended 项）
     stack: Vec<TermEntry>,
     next_qid: u64,
-    /// 集合操作后待决：下一个 SELECT/WITH 开启兄弟块（弹旧项再压新项）
+    /// 集合 id 分配器
+    set_seq: u64,
+    /// 集合 id → 成立时的括号深度（ORDER BY 只在集合本层生效——
+    /// 括号成员自身的 ORDER BY 不触发集合尾）
+    set_gdepth: BTreeMap<u64, usize>,
+    /// 各括号层最近成立的集合 id（栈空跨帧延续兜底：
+    /// `a UNION (b) UNION c` 的 c 仍属同一集合）
+    level_set: BTreeMap<usize, u64>,
+    /// 集合操作后待决：下一个 SELECT/WITH/VALUES/TABLE 开启兄弟块
+    /// （弹旧项再压新项）
     pending_sibling: bool,
+    /// 待决兄弟块的集合归属（弹光栈时仍能把新项挂回集合）
+    pending_set: Option<u64>,
+    /// 括号嵌套深度（两遍一致递增/回卷；帧内项以此标记归属）
+    gdepth: usize,
+    /// LIMIT/OFFSET/FETCH 表达式域：集合输出别名不可见
+    outputs_off: bool,
 }
 
 impl QueryScope {
@@ -182,59 +236,150 @@ impl QueryScope {
             .any(|&q| q == 0 || self.stack.iter().any(|e| !e.ended && e.qid == q))
     }
 
-    /// 查询级关键字处置（仅查询域调用）：SELECT/WITH 开启新查询项；
-    /// UNION/MINUS/INTERSECT/EXCEPT 置兄弟待决；VALUES/TABLE 与
-    /// SELECT 同口径开新查询项——集合操作的 VALUES/TABLE 兄弟分支
-    /// 消费待决弹出现行项再压新项（九轮阻断：
-    /// `… FROM supplier s UNION ALL VALUES(s) LIMIT s` 的 VALUES 分支
-    /// 曾不切项 → 左支别名 s 遮蔽 PL 标量 → VALUES(s) 未替换、
-    /// 运行期 KERNEL-0010）；LIMIT/OFFSET/FETCH 结束最内层查询项
-    /// （八轮复审阻断：`… UNION ALL SELECT … FROM sys_dummy s LIMIT s`
-    /// 的末位项别名 s 曾在外层 LIMIT 仍活跃 → PL 变量 s 未替换、
-    /// KERNEL-0010，参照 result={1,2}）。ORDER BY 不在此列——
-    /// 集合查询的 ORDER BY 仍处查询项内，该处别名须保持可见。
-    pub(super) fn on_keyword(&mut self, word: &str) {
+    /// 集合输出别名作用域集合在当前位置是否可见：不在
+    /// LIMIT/OFFSET/FETCH 表达式域，且不存在该集合的未完成成员项——
+    /// 成员分支体内/兄弟分支不可见；集合尾 ORDER BY（成员 body_done）
+    /// 与帧回卷后的外层上下文可见。
+    pub(super) fn output_visible(&self, sets: &BTreeSet<u64>) -> bool {
+        !self.outputs_off
+            && sets.iter().any(|id| {
+                !self
+                    .stack
+                    .iter()
+                    .any(|e| e.set == Some(*id) && !e.body_done)
+            })
+    }
+
+    /// 当前括号嵌套深度（ParenFrame 记入，`)` 时回卷比对）。
+    pub(super) fn gdepth(&self) -> usize {
+        self.gdepth
+    }
+
+    /// 输出别名抑制位当前值（ParenFrame 记入，`)` 恢复）。
+    pub(super) fn outputs_off(&self) -> bool {
+        self.outputs_off
+    }
+
+    /// `(` 进入：括号深度 +1（两遍同口径）。
+    pub(super) fn enter_group(&mut self) {
+        self.gdepth += 1;
+    }
+
+    /// `)` 回卷：弹出深于帧深 `gd` 的全部查询项（帧内开出的项——
+    /// 包括栈深未增长的集合兄弟替换项），恢复括号深与输出抑制位。
+    pub(super) fn close_group(&mut self, gd: usize, outputs_off: bool) {
+        while self.stack.last().is_some_and(|e| e.gdepth > gd) {
+            self.stack.pop();
+        }
+        self.gdepth = gd;
+        self.outputs_off = outputs_off;
+    }
+
+    /// 查询级关键字处置（仅查询域调用）：SELECT/WITH/VALUES/TABLE 开启
+    /// 新查询项；UNION/MINUS/INTERSECT/EXCEPT 置兄弟待决并把当前项编入
+    /// 集合（首次产生 SetFormed）；ORDER 是集合尾子句——末位成员查询体
+    /// 结束（成员自身 ORDER BY 在括号帧内，其集合深度不匹配不触发）；
+    /// LIMIT/OFFSET/FETCH 结束最内层查询项并抑制输出别名（八轮阻断：
+    /// `… UNION ALL SELECT … FROM sys_dummy s LIMIT s` 的末位项别名 s
+    /// 曾在外层 LIMIT 仍活跃 → PL 变量 s 未替换、KERNEL-0010，参照
+    /// result={1,2}）。返回集合成立事件供第一遍提升输出别名。
+    pub(super) fn on_keyword(&mut self, word: &str) -> Option<SetFormed> {
         match word {
-            "SELECT" | "WITH" | "VALUES" | "TABLE" => self.open_term(),
-            "UNION" | "MINUS" | "INTERSECT" | "EXCEPT" => self.pending_sibling = true,
-            "LIMIT" | "OFFSET" | "FETCH" => self.end_term(),
-            _ => {}
+            "SELECT" | "WITH" | "VALUES" | "TABLE" => {
+                self.open_term();
+                None
+            }
+            "UNION" | "MINUS" | "INTERSECT" | "EXCEPT" => self.mark_set_op(),
+            "ORDER" => {
+                // 集合尾 ORDER BY：仅当栈顶项属本层集合时结束其查询体
+                // （括号成员自身的 ORDER BY 处于更深 gdepth，不触发）
+                let set_tail = self
+                    .stack
+                    .last()
+                    .and_then(|t| t.set)
+                    .is_some_and(|id| self.set_gdepth.get(&id) == Some(&self.gdepth));
+                if set_tail {
+                    if let Some(top) = self.stack.last_mut() {
+                        top.body_done = true;
+                    }
+                }
+                None
+            }
+            "LIMIT" | "OFFSET" | "FETCH" => {
+                self.outputs_off = true;
+                self.end_term();
+                None
+            }
+            _ => None,
         }
     }
 
-    /// 开启查询项：pending 时先弹出现行项（集合操作兄弟块互不可见），
-    /// 再压新 qid（无 pending 时为嵌套子块，压在当前项之上）。
-    fn open_term(&mut self) {
-        if self.pending_sibling {
-            self.stack.pop();
-            self.pending_sibling = false;
+    /// 集合操作词：置兄弟待决；栈顶项首次编入集合时分配集合 id 并产生
+    /// SetFormed（输出别名提升点）。同一集合链的后续集合算子
+    /// （`a UNION b UNION c`）不再产生——输出名只取首支；栈空跨帧
+    /// 延续（`a UNION (b) UNION c`）经 level_set 兜底沿用本层集合。
+    fn mark_set_op(&mut self) -> Option<SetFormed> {
+        self.pending_sibling = true;
+        let g = self.gdepth;
+        if let Some(top) = self.stack.last_mut() {
+            if top.set.is_some() {
+                self.pending_set = top.set;
+                return None;
+            }
+            if let Some(&id) = self.level_set.get(&g) {
+                top.set = Some(id);
+                self.pending_set = Some(id);
+                return None;
+            }
+            self.set_seq += 1;
+            self.set_gdepth.insert(self.set_seq, g);
+            self.level_set.insert(g, self.set_seq);
+            top.set = Some(self.set_seq);
+            self.pending_set = Some(self.set_seq);
+            return Some(SetFormed {
+                set: self.set_seq,
+                member: top.qid,
+            });
         }
+        if let Some(&id) = self.level_set.get(&g) {
+            self.pending_set = Some(id);
+        }
+        None
+    }
+
+    /// 开启查询项：pending 时先弹出现行项（集合操作兄弟块互不可见），
+    /// 新项继承集合归属（优先被弹项，其次待决集合兜底）；再压新 qid
+    /// （无 pending 时为嵌套子块，压在当前项之上）。
+    fn open_term(&mut self) {
+        let set = if self.pending_sibling {
+            self.pending_sibling = false;
+            let inherited = self.stack.pop().and_then(|e| e.set).or(self.pending_set);
+            self.pending_set = None;
+            inherited
+        } else {
+            None
+        };
         self.next_qid += 1;
         self.stack.push(TermEntry {
             qid: self.next_qid,
             ended: false,
+            body_done: false,
+            set,
+            gdepth: self.gdepth,
         });
     }
 
     /// 结束最内层查询项：LIMIT/OFFSET/FETCH 是查询的收尾子句，其后
     /// 词元（外层 LIMIT 的 PL 标量、FETCH 的 INTO 目标等）不再处于
-    /// 任何查询块内——标记栈顶 ended 使末位分支别名对其不可见。
-    /// 条目保留占位（不 pop）：`LIMIT 1 OFFSET 2` 连写时 OFFSET 看到
-    /// 的仍是已结束的本项而非父项；空栈（UPDATE/DELETE 等 FROM 域）
-    /// 为 no-op。
+    /// 任何查询块内——标记栈顶 ended 使末位分支别名对其不可见，
+    /// body_done 使集合输出别名对 LIMIT 表达式域之后可见（实际由
+    /// outputs_off 抑制——LIMIT 不接受列引用）。条目保留占位（不 pop）：
+    /// `LIMIT 1 OFFSET 2` 连写时 OFFSET 看到的仍是已结束的本项而非
+    /// 父项；空栈（UPDATE/DELETE 等 FROM 域）为 no-op。
     fn end_term(&mut self) {
         if let Some(top) = self.stack.last_mut() {
             top.ended = true;
+            top.body_done = true;
         }
-    }
-
-    /// 括号帧进入时的栈深（帧记入 ParenFrame.qdepth，`)` 时 truncate 回卷）。
-    pub(super) fn depth(&self) -> usize {
-        self.stack.len()
-    }
-
-    /// 括号帧退出：截断到进入深度——弹出帧内开出的全部查询项。
-    pub(super) fn truncate(&mut self, depth: usize) {
-        self.stack.truncate(depth);
     }
 }
