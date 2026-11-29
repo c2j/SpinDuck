@@ -473,3 +473,83 @@ fn should_chain_multiword_typecast_as_percent_operand() {
         format!("SELECT {}", bound(&inner, "0"))
     );
 }
+
+// ── 九轮复审：typemod 合法性（非法参数组不得静默分类）──
+// openGauss 实测：DECIMAL(0,0)/DECIMAL(1001,0)/DECIMAL(10,11)（p>1000、
+// s>p）与 BIGINT(10)/DOUBLE PRECISION(10)（整型/浮点族不收 typemod）
+// 全部报错。literal_class 对非法 typemod 必须 Other——unsafe/spec
+// 分支据此 BIZ-0136 显式拒绝，不得把"cast 后值"分类套用到非法类型上
+// （Zero 会让 unsafe 路径**丢弃除数文本**，掩盖内核本应报的类型错误）。
+
+#[test]
+fn should_classify_illegal_decimal_typemod_as_other() {
+    assert_eq!(literal_class("0.4::DECIMAL(0,0)"), LitClass::Other);
+    assert_eq!(literal_class("0.4::DECIMAL(1001,0)"), LitClass::Other);
+    assert_eq!(literal_class("0.4::DECIMAL(10,11)"), LitClass::Other);
+    assert_eq!(literal_class("0.4::DECIMAL(10,2,3)"), LitClass::Other);
+    // 合法边界不受影响：DECIMAL(1,0)/(1000,1)/(10) 仍按 s 判零
+    assert_eq!(literal_class("0.4::DECIMAL(1,0)"), LitClass::Zero);
+    assert_eq!(literal_class("0.04::DECIMAL(1000,1)"), LitClass::Zero);
+    assert_eq!(literal_class("0.4::DECIMAL(10)"), LitClass::Zero);
+}
+
+#[test]
+fn should_classify_illegal_nondecimal_typemod_as_other() {
+    // 整数族/双精度不收 typemod：参数组出现即 Other（旧实现忽略参数
+    // 直接按族分类 → `1::BIGINT(10)` 误判 NonZero、`0.4::DOUBLE
+    // PRECISION(10)` 误判 NonZero）。
+    assert_eq!(literal_class("1::BIGINT(10)"), LitClass::Other);
+    assert_eq!(literal_class("0::INT(4)"), LitClass::Other);
+    assert_eq!(literal_class("0.4::DOUBLE PRECISION(10)"), LitClass::Other);
+    assert_eq!(literal_class("0.4::REAL(10)"), LitClass::Other);
+    assert_eq!(literal_class("0.4::FLOAT8(3)"), LitClass::Other);
+    // FLOAT(p) 合法（1..=53，p>24 为双精度语义）：保值判定按精度族
+    assert_eq!(literal_class("0.4::FLOAT(10)"), LitClass::NonZero);
+    assert_eq!(literal_class("1e-50::FLOAT(10)"), LitClass::Other);
+    assert_eq!(literal_class("0.4::FLOAT(30)"), LitClass::NonZero);
+    assert_eq!(literal_class("0.4::FLOAT(0)"), LitClass::Other);
+    assert_eq!(literal_class("0.4::FLOAT(54)"), LitClass::Other);
+}
+
+#[test]
+fn should_reject_aggregate_operand_with_illegal_typemod_divisor() {
+    // unsafe + Other → BIZ-0136：非法 typemod 不得被 Zero/NonZero
+    // 分类"救活"（Zero 会丢弃除数文本，掩盖内核类型错误）。
+    for sql in [
+        "SELECT COUNT(*) % 0.4::DECIMAL(0,0) FROM t",
+        "SELECT COUNT(*) % 1::BIGINT(10) FROM t",
+        "SELECT COUNT(*) % 0.4::DOUBLE PRECISION(10) FROM t",
+    ] {
+        let err = rewrite_mod_zero(sql).unwrap_err();
+        assert_eq!(err.code.0, "BIZ-0136", "{sql} => {}", err.message);
+    }
+}
+
+#[test]
+fn should_keep_safe_operand_with_illegal_typemod_in_bound_form() {
+    // 安全操作数不经 literal_class：非法 typemod 原样进绑定形态，
+    // 由内核报类型错误（不在改写层抢判）。
+    assert_eq!(
+        rewrite_mod_zero("SELECT x % 1::BIGINT(10)").unwrap(),
+        format!("SELECT {}", bound("x", "1::BIGINT(10)"))
+    );
+}
+
+#[test]
+fn should_consume_multiword_type_suffix_with_params() {
+    // type_suffix_at 合成词元直测（不经 ogsql Parser——上游对
+    // `::DOUBLE PRECISION(10)` 的 AST 形态另有验证）：多词名 +
+    // 参数组整体消费，name/params/end 三件套钉住。
+    use crate::sql::rewrite::concat::type_suffix_at;
+    let toks = Tokenizer::new("::DOUBLE PRECISION(10)").tokenize().unwrap();
+    let s = type_suffix_at("::DOUBLE PRECISION(10)", &toks, 1).unwrap();
+    assert_eq!(s.name, "DOUBLE PRECISION");
+    assert_eq!(s.params, Some(vec![10]));
+    assert_eq!(s.end, toks.len() - 1); // Eof 前
+    let toks = Tokenizer::new("::CHARACTER VARYING(20)")
+        .tokenize()
+        .unwrap();
+    let s = type_suffix_at("::CHARACTER VARYING(20)", &toks, 1).unwrap();
+    assert_eq!(s.name, "CHARACTER VARYING");
+    assert_eq!(s.params, Some(vec![20]));
+}

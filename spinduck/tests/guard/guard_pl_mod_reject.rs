@@ -670,3 +670,50 @@ fn should_chain_multiword_typecast_into_percent_zero() {
         Some(SpinValue::Int(1))
     );
 }
+
+#[test]
+fn should_chain_mod_call_multiword_typecast_into_percent_zero() {
+    // 九轮复审①推广：mod() 闭括号后的多词类型名（DOUBLE PRECISION）
+    // 同样按完整主元边界判 % 接续——`mod(1,2)::DOUBLE PRECISION % 0`
+    // → mod=1、1%0=1（参照 openGauss = 1）。
+    let mut eng = engine();
+    let sql = "CREATE OR REPLACE FUNCTION f_mwm RETURN NUMBER IS \
+         v NUMBER; BEGIN \
+         SELECT (mod(1, 2)::DOUBLE PRECISION % 0)::INTEGER INTO v FROM sys_dummy; \
+         RETURN v; END;";
+    eng.register(sql).unwrap();
+    assert_eq!(
+        eng.call("f_mwm", &[]).unwrap().return_value,
+        Some(SpinValue::Int(1))
+    );
+}
+
+#[test]
+fn should_reject_aggregate_operand_with_illegal_typemod_divisor() {
+    // 九轮复审③：非法 typemod（openGauss 全部报错的形态）不得被
+    // cast 后零性分类"救活"——unsafe + Other → BIZ-0136 显式拒绝，
+    // 不让 Zero/NonZero 分类丢弃或放行会掩盖内核类型错误的除数。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE ctm(x BIGINT)",
+        "INSERT INTO ctm VALUES (1),(2),(3)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    // 注：`DOUBLE PRECISION(10)`/`REAL(10)` 形态在 ogsql-parser 即有损
+    // 丢弃参数组（parse error + formatter 输出无参形态），改写层不可达——
+    // 上游限制已登记 validation.md；此处用参数组可幸存到文本层的
+    // `FLOAT(0)`（p∉1..=53，openGauss 报错）钉住同一判定。
+    for (fname, expr) in [
+        ("f_tm1", "0.4::DECIMAL(0,0)"),
+        ("f_tm2", "1::BIGINT(10)"),
+        ("f_tm3", "0.4::FLOAT(0)"),
+    ] {
+        let sql = format!(
+            "CREATE OR REPLACE FUNCTION {fname} RETURN NUMBER IS \
+             v NUMBER; BEGIN SELECT COUNT(*) % {expr} INTO v FROM ctm; RETURN v; END;"
+        );
+        let error = eng.register(&sql).unwrap_err();
+        assert_eq!(error.code.0, "BIZ-0136", "{expr} => {}", error.message);
+    }
+}

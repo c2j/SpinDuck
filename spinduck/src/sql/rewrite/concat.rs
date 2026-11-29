@@ -271,15 +271,16 @@ fn type_word_continues(prev: &str, cand: &str) -> bool {
     )
 }
 
-/// `::` 类型后缀的解析结果：结束下标 + 归一化类型名 + 可选精度标度。
+/// `::` 类型后缀的解析结果：结束下标 + 归一化类型名 + 可选参数组。
 pub(super) struct TypeSuffix {
     /// 类型名（含参数组）后的第一个词元下标
     pub end: usize,
     /// 归一化大写类型名（多词以空格连接，如 `DOUBLE PRECISION`）
     pub name: String,
-    /// `(p[,s])` 参数的标度分量：`DECIMAL(10,2)` → Some(2)、
-    /// `DECIMAL(10)` → Some(0)；无参数或参数非常量整数 → None
-    pub scale: Option<i64>,
+    /// `(p[,s…])` 参数组：None = 无参数组；Some(vec) = 参数组存在，
+    /// vec 为全部整数字面量参数（空 vec = 空组/含非整数参数——畸形，
+    /// 合法性判定一律按非法处理，见 mod_zero 的 typemod_legal）。
+    pub params: Option<Vec<i64>>,
 }
 
 /// `j`（`::` 之后）起的类型名：`name[(p[,s])]`——首词必须是名字
@@ -291,7 +292,7 @@ pub(super) fn type_suffix_at(
     mut j: usize,
 ) -> Option<TypeSuffix> {
     let mut words = Vec::new();
-    let mut scale = None;
+    let mut params = None;
     match toks.get(j).map(|t| &t.token) {
         Some(Token::Ident(_) | Token::QuotedIdent(_) | Token::Keyword(_)) => {
             words.push(word(text, &toks[j]));
@@ -303,7 +304,13 @@ pub(super) fn type_suffix_at(
         match toks.get(j).map(|t| &t.token) {
             Some(Token::LParen) => {
                 let close = match_paren(toks, j)?;
-                scale = type_params_scale(toks, j, close);
+                // 重复参数组（`T(1)(2)`，非法形态）→ 毒化为空 vec，
+                // 不让第二组"覆盖"第一组造成误分类
+                params = Some(if params.is_some() {
+                    Vec::new()
+                } else {
+                    type_params(toks, j, close)
+                });
                 j = close;
             }
             Some(Token::Ident(_) | Token::QuotedIdent(_) | Token::Keyword(_)) => {
@@ -321,23 +328,38 @@ pub(super) fn type_suffix_at(
     Some(TypeSuffix {
         end: j,
         name: words.join(" "),
-        scale,
+        params,
     })
 }
 
-/// `(p[,s])` 参数组的标度分量：只接受纯整数字面量参数
-/// （`decimal(10,2)` → Some(2)、`decimal(10)` → Some(0)）；
-/// 其余形态（空/浮点/表达式/注释混入除外）→ None。
-fn type_params_scale(toks: &[TokenWithSpan], open: usize, close: usize) -> Option<i64> {
-    let inner: Vec<&Token> = (open + 1..close.saturating_sub(1))
-        .map(|k| &toks[k].token)
-        .filter(|t| !matches!(t, Token::Comment(_) | Token::Hint(_)))
-        .collect();
-    match inner.as_slice() {
-        [Token::Integer(_)] => Some(0),
-        [Token::Integer(_), Token::Comma, Token::Integer(s)] => Some(*s),
-        _ => None,
+/// `(p[,s…])` 参数组的整数字面量序列：`decimal(10,2)` → `[10, 2]`、
+/// `decimal(10)` → `[10]`。空组、含非整数/非常量参数、悬空逗号等
+/// 畸形形态 → 空 vec（调用方按"参数组存在但不可证"处理）。
+fn type_params(toks: &[TokenWithSpan], open: usize, close: usize) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut expect_int = true;
+    for t in toks
+        .iter()
+        .take(close.saturating_sub(1))
+        .skip(open + 1)
+        .map(|t| &t.token)
+    {
+        if matches!(t, Token::Comment(_) | Token::Hint(_)) {
+            continue;
+        }
+        match t {
+            Token::Integer(v) if expect_int => {
+                out.push(*v);
+                expect_int = false;
+            }
+            Token::Comma if !expect_int => expect_int = true,
+            _ => return Vec::new(),
+        }
     }
+    if expect_int && !out.is_empty() {
+        return Vec::new(); // 尾逗号
+    }
+    out
 }
 
 /// `::type` 后缀（如 `x::varchar`、`x::decimal(18,2)`、`x::double precision`）

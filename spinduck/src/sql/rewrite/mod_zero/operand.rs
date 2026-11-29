@@ -342,19 +342,51 @@ fn cast_literal_class(
         return LitClass::Other;
     };
     let name = suffix.name.as_str();
+    // 九轮复审：非法 typemod 不得静默分类——`0.4::DECIMAL(0,0)` 判 Zero
+    // 会让 unsafe 路径丢弃除数文本，掩盖内核本应报的类型错误；统一 Other
+    // 交既有分流（unsafe/spec → BIZ-0136；安全操作数不经此函数，内核
+    // 照常报类型错误）。
+    if !typemod_legal(name, suffix.params.as_deref()) {
+        return LitClass::Other;
+    }
     if INT_CAST_TYPES.contains(&name) {
         return round_zero_class(&mantissa, exp10, 0);
     }
     if DECIMAL_CAST_TYPES.contains(&name) {
-        return match suffix.scale {
-            Some(s) => round_zero_class(&mantissa, exp10, s),
-            None => LitClass::Other,
+        // 裸 DECIMAL（无参数组）两侧口径不一 → Other；(p) 即 s=0、(p,s) 按 s
+        let scale = match suffix.params.as_deref() {
+            Some([_]) => 0,
+            Some([_, s]) => *s,
+            _ => return LitClass::Other,
         };
+        return round_zero_class(&mantissa, exp10, scale);
     }
     if REAL_CAST_TYPES.contains(&name) || DOUBLE_CAST_TYPES.contains(&name) {
-        return float_cast_class(&mantissa, exp10, DOUBLE_CAST_TYPES.contains(&name));
+        // FLOAT(p)：p>24 为双精度语义（下溢界放宽到 1e-300）；裸 FLOAT
+        // 在 PG/openGauss 实为双精度，但保守按 REAL 界处理（只多拒不误放）
+        let is_double = DOUBLE_CAST_TYPES.contains(&name)
+            || matches!(suffix.params.as_deref(), Some([p]) if *p > 24);
+        return float_cast_class(&mantissa, exp10, is_double);
     }
     LitClass::Other
+}
+
+/// typemod 合法性（openGauss 口径，九轮复审）：DECIMAL/NUMERIC 收
+/// `(p)`/`(p,s)`——1≤p≤1000、0≤s≤p；FLOAT 收单参 p∈1..=53；其余类型
+/// 一律不收参数组（出现即非法）。params=None（无参数组）恒合法——
+/// 各族默认形态由族表自身口径兜底。
+fn typemod_legal(name: &str, params: Option<&[i64]>) -> bool {
+    let Some(p) = params else {
+        return true;
+    };
+    if DECIMAL_CAST_TYPES.contains(&name) {
+        return match p {
+            [prec] => (1..=1000).contains(prec),
+            [prec, s] => (1..=1000).contains(prec) && (0..=*prec).contains(s),
+            _ => false,
+        };
+    }
+    name == "FLOAT" && matches!(p, [prec] if (1..=53).contains(prec))
 }
 
 /// 剥掉 sig 首尾整体包裹的冗余括号（`(0.4)` → `0.4`）。
