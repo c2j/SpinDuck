@@ -6435,3 +6435,54 @@ fold 与 ast.rs MOD 分支同口径分流：
 - 守护：`guard_pl_mod_reject.rs` 38 例（+1 矩阵⑦四格）、`mod_zero`
   单测 48；红→绿说明：矩阵⑦守护为先验绿的回归锁（行为本就正确），
   非修复转绿。
+
+### 十三轮阻断：非法 typemod 词元层总检（修复 `e7ac689`）
+
+- 十二轮两格（`::DOUBLE PRECISION(10)` 多词类型+参数组、
+  `DECIMAL(3,1)(3,1)` 重复参数组）在 PL 静态 `sql_text` 与
+  SELECT INTO formatter 两条通道均被上游有损处理截断，改写层
+  `operand_of`/`literal_class` 不可达——证据在进入 IR 前已销毁。
+- 修复：`gate/dialect.rs` 新增 `reject_illegal_typemod`，与
+  `reject_infix_mod` 同挂点（注册入口原始词元流），复用
+  `typemod_legal_in_tokens` 对 `%`/裸 `mod` 上下文中全部
+  `::type[(…)]` 做全族合法性总检 → BIZ-0136；作用域与 mod_zero
+  改写门一致（仅含 MOD 的候选流才扫描），不扩张拒绝面。
+- 守护：`guard_pl_mod_reject` 40 例（+2 e2e SELECT INTO 两格）、
+  `dialect.rs` 单测 +4（多词+参数组、重复组 unsafe 形态
+  `mod(x,…)`、非 typemod 族带参、合法 typemod/无 MOD 上下文豁免）。
+
+### 十四轮阻断：浮点族除数 int8 解析 + 类型族补全 + gate 收窄（修复 `495fdc2`）
+
+- **浮点除数语义族（openGauss A 容器逐格实测钉函数）**：`int %
+  <DP/REAL>` 除数与数值 `%`、`mod()` 三族互异——DP/REAL 族除数
+  按 int8 解析（round-half-away-from-zero，如 `1.5::DP::BIGINT`=2、
+  `2.5`=2、`-2.5`=-2）后走整数 `%`；rint==0 时结果=被除数
+  （`3 % 0.4::DP`=3）。`mod()` 函数调用显式排除在 rint 解析外
+  （`via_mod_call` → NotFloat，保持数值语义 `mod(3,0.4)`=0.2）。
+  实测锚点：`3%0.4::DP`=3、`3%1.5::DP`=1、`3%2.5::DP`=1、
+  `7%2.5::DP`=1、`5.5%1.5::DP`=1.0、`2%2.5::DP`=0；数值形态
+  `3%0.4`=0.2、`3%1.5`=0、`3%2.5`=0.5。
+  实现：`mod_zero/floatlit.rs` f64 round-trip `M×10^e`（exp10
+  clamp ±400、`!is_finite` → BIZ-0136）；安全路径 Unknown 族
+  acc 发 `CASE WHEN typeof(a) IN (int族) THEN CAST(a AS BIGINT)
+  % rint ELSE a % b END` 分流（`float_dispatch_else`）。
+- **合法类型族补全**：NUMBER/NUMERIC/DEC/DECIMAL 进
+  DECIMAL_CAST_TYPES；VARCHAR2/NVARCHAR2/NATIONAL CHAR VARYING
+  等字符族补入 `typemod_legal`（对照 openGauss A：`1::BIGINT(10)`/
+  `1::INT(4)` 语法错误、`'A'||'1'::NATIONAL CHAR||'B'`=A1B）。
+- **校验范围收窄**：`reject_illegal_typemod` 不再扫全流——新增
+  `mod_operand_regions`（operand.rs）按 `primary_end`/
+  `extend_postfix`/`match_paren` 在词元流定位每个实际 MOD
+  操作数区间，gate 只对区间切片做 typemod 总检。修复误拒：
+  `SELECT 7 % 3` 与 `SELECT 1::NUMBER(10,0)` 共存的例程不再被拒
+  （合法 cast 在 MOD 操作数外不受影响）。
+- **极端指数防护**：floatlit 解析用 `saturating_sub`/`clamp`，
+  `1.0e-9223372036854775808` 类指数不 panic（Overflow →
+  BIZ-0136 显式拒绝）。
+- 文件规模整改：`mod_zero.rs` 拆 `fold.rs`/`floatlit.rs`/
+  `typemod.rs` 子模块（AGENTS §3 单文件 ≤500 行）。
+- 守护：`mod_zero` 单测 ~30 新例（浮点矩阵、类型族、极端指数、
+  operand regions）；`guard_pl_mod_reject` 47 例（+e2e 浮点族
+  `should_resolve_int_percent_float_divisor_like_gaussdb` 等）；
+  `dialect.rs` 收窄守护（MOD 操作数外合法 typemod 不误拒）。
+  红→绿实测：修复前 `3 % 0.4::DP` 走数值 `%` 得 0.2（应为 3）。
