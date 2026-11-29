@@ -53,6 +53,11 @@ pub(crate) fn reject_infix_mod(tokens: &[TokenWithSpan]) -> Result<(), EngineErr
 /// 作用域与 mod_zero 改写门一致：仅当词元流含 `%` 或裸 `mod`
 /// （mod_zero 候选文本）才扫描——非 MOD 上下文的 typemod 形态维持
 /// 既有口径（交内核/formatter 既有路径），不在本规则扩张拒绝面。
+///
+/// 十四轮②收窄：只对**实际 MOD 操作数区间**做总检——`mod_operand_regions`
+/// 按主元边界（`primary_end`+postfix 粘合）定位 `%` 两侧与 `mod()`
+/// 实参。例程别处的 `%`/`mod` 不再连带拒绝合法 cast
+/// （`SELECT 7 % 3` 与 `SELECT 1::NUMBER(10,0)` 同例程共存放行）。
 pub(crate) fn reject_illegal_typemod(
     text: &str,
     tokens: &[TokenWithSpan],
@@ -60,13 +65,18 @@ pub(crate) fn reject_illegal_typemod(
     let has_mod_candidate = tokens
         .iter()
         .any(|t| matches!(t.token, Token::Percent) || is_bare_mod(&t.token));
-    if !has_mod_candidate || crate::sql::rewrite::typemod_legal_in_tokens(text, tokens) {
+    if !has_mod_candidate {
         return Ok(());
     }
-    Err(EngineError::business(
-        136,
-        "illegal type modifier in cast (openGauss syntax error)",
-    ))
+    for (s, e) in crate::sql::rewrite::mod_operand_regions(text, tokens) {
+        if !crate::sql::rewrite::typemod_legal_in_tokens(text, &tokens[s..e]) {
+            return Err(EngineError::business(
+                136,
+                "illegal type modifier in cast (openGauss syntax error)",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 裸 `MOD`：未加引号、大小写不敏感。
@@ -488,5 +498,49 @@ mod tests {
         assert!(scan_sql("SELECT 1::DOUBLE PRECISION % 0 FROM t").is_ok());
         assert!(scan_sql("SELECT 1::BIGINT(10) FROM t").is_ok());
         assert!(scan_sql("SELECT a::VARCHAR(10), b::TIMESTAMP(3) FROM t").is_ok());
+    }
+
+    // ── 十四轮②：gate 收窄到实际 MOD 操作数区间 ──
+
+    #[test]
+    fn should_exempt_legal_casts_outside_mod_operand_regions() {
+        // 外部复现：例程别处有 `%`/`mod` 不得连带拒绝合法 cast
+        // （`1::NUMBER(10,0)` 合法但旧实现整流扫描误拒）。
+        assert!(
+            scan_sql("SELECT 7 % 3 INTO a FROM t; SELECT 1::NUMBER(10,0) INTO b FROM t").is_ok()
+        );
+        // 非法 typemod 但不在 MOD 操作数内 → 本门不检（交既有通道判定）
+        assert!(scan_sql("SELECT x::INT(4), 7 % 3 FROM t").is_ok());
+        assert!(scan_sql("SELECT 1::BIGINT(10), mod(y, 2) FROM t").is_ok());
+    }
+
+    #[test]
+    fn should_still_reject_illegal_typemod_inside_nested_mod_operands() {
+        // 嵌套形态：`f(y % …)` 内层 % 操作数同样定位（主元逐位试探不跳步）
+        let r = scan_sql("SELECT f(y % 1::DOUBLE PRECISION(10)) FROM t");
+        assert_eq!(r.unwrap_err().code.0, "BIZ-0136");
+        // 括号包裹的 % 链操作数
+        let r = scan_sql("SELECT (y % 1::BIGINT(10)) FROM t");
+        assert_eq!(r.unwrap_err().code.0, "BIZ-0136");
+        // mod() 实参整体标注
+        let r = scan_sql("SELECT g(mod(x, 1::INT(4))) FROM t");
+        assert_eq!(r.unwrap_err().code.0, "BIZ-0136");
+    }
+
+    #[test]
+    fn should_accept_newly_legal_type_families_in_mod_operands() {
+        // 十四轮①：NUMBER/DEC/VARCHAR2/NVARCHAR2 合法族入表
+        assert!(scan_sql("SELECT 1::NUMBER(10,0) % 2 FROM t").is_ok());
+        assert!(scan_sql("SELECT x % 'a'::VARCHAR2(10) FROM t").is_ok());
+        assert!(scan_sql("SELECT x % 'a'::NVARCHAR2(20) FROM t").is_ok());
+        assert!(scan_sql("SELECT x % 1::DEC(10,2) FROM t").is_ok());
+        // 边界仍拒：VARCHAR2(0)、NUMBER(0,0)、NUMBER(1001,0)
+        for bad in [
+            "SELECT x % 'a'::VARCHAR2(0) FROM t",
+            "SELECT x % 1::NUMBER(0,0) FROM t",
+            "SELECT x % 1::NUMBER(1001,0) FROM t",
+        ] {
+            assert_eq!(scan_sql(bad).unwrap_err().code.0, "BIZ-0136", "{bad}");
+        }
     }
 }

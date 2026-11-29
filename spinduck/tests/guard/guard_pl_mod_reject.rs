@@ -15,7 +15,7 @@
 //! （X4.mod / X4.modsql / X4.retmod / X4.lit）全部覆盖。
 #![cfg(feature = "native")]
 
-use spinduck_core::{BindMap, DuckExecutor, Engine, RuleRegistry, SpinValue};
+use spinduck_core::{BindMap, DuckExecutor, Engine, RuleRegistry, SpinValue, SqlExecutor};
 
 fn engine() -> Engine {
     let eng = Engine::new(
@@ -867,4 +867,160 @@ fn should_reject_duplicate_type_params_in_select_into_channel() {
               INTO v FROM cdup; RETURN v; END;";
     let error = eng.register(sql).unwrap_err();
     assert_eq!(error.code.0, "BIZ-0136", "{}", error.message);
+}
+
+#[test]
+fn scratch_duck_semantics() {
+    use spinduck_core::{BindMap, DuckExecutor};
+    let ex = DuckExecutor::open_in_memory().unwrap();
+    for sql in [
+        "SELECT 3 % 0.4::DOUBLE PRECISION AS v",
+        "SELECT 3 % 1.5::DOUBLE PRECISION AS v",
+        "SELECT 3 % 2.5::DOUBLE PRECISION AS v",
+        "SELECT 1.5::DOUBLE PRECISION % 3 AS v",
+        "SELECT 1.5::DOUBLE PRECISION::BIGINT AS v",
+        "SELECT 2.5::DOUBLE PRECISION::BIGINT AS v",
+        "SELECT -2.5::DOUBLE PRECISION::BIGINT AS v",
+        "SELECT round(2.5::DOUBLE) AS v",
+        "SELECT round(3.5::DOUBLE) AS v",
+        "SELECT round(-2.5::DOUBLE) AS v",
+        "SELECT typeof(3) AS v",
+        "SELECT typeof(3::BIGINT) AS v",
+        "SELECT typeof(1.5) AS v",
+        "SELECT typeof(1.5::DOUBLE PRECISION) AS v",
+        "SELECT 5.5 % 1.5::DOUBLE PRECISION AS v",
+        "SELECT 5.5::NUMERIC % 1.5::DOUBLE PRECISION AS v",
+        "SELECT -5.5::NUMERIC % 1.5::DOUBLE PRECISION AS v",
+        "SELECT 3 % 1e19::DOUBLE PRECISION AS v",
+    ] {
+        let r = ex.query(sql, &BindMap::new());
+        match r {
+            Ok(mut s) => eprintln!("VAL {sql} => {:?}", s.fetch_many(1)),
+            Err(e) => eprintln!("ERR {sql} => {}", e.message.lines().next().unwrap_or("")),
+        }
+    }
+}
+
+// ── 十四轮复审：浮点除数 int8 解析 / 合法类型族 / gate 收窄 ──
+
+/// SELECT INTO 通道求值助手（与上文 f_* 形态同口径）。
+fn eval_select(eng: &mut Engine, expr: &str) -> SpinValue {
+    let sql = format!(
+        "CREATE OR REPLACE FUNCTION f_ev RETURN NUMBER IS \
+         v NUMBER; BEGIN SELECT {expr} INTO v FROM sys_dummy; RETURN v; END;"
+    );
+    eng.register(&sql)
+        .unwrap_or_else(|e| panic!("{expr} register: {e}"));
+    eng.call("f_ev", &[])
+        .unwrap()
+        .return_value
+        .unwrap_or_else(|| panic!("{expr} returned no value"))
+}
+
+#[test]
+fn should_resolve_int_percent_float_divisor_like_gaussdb() {
+    // openGauss A 容器实测矩阵：int % <DP/REAL> → int8 解析
+    // （浮点侧 rint 半数向偶转 int8，MOD(n,0)=n 保留）。
+    // 三族三值互异：本例 int%DP；数值 % 与 mod() 另测。
+    for (expr, want) in [
+        ("3 % 0.4::DOUBLE PRECISION", SpinValue::Int(3)),
+        ("3 % 1.5::DOUBLE PRECISION", SpinValue::Int(1)),
+        ("3 % 2.5::DOUBLE PRECISION", SpinValue::Int(1)),
+        ("7 % 0.4::DOUBLE PRECISION", SpinValue::Int(7)),
+        ("5 % 1.5::DOUBLE PRECISION", SpinValue::Int(1)),
+        ("7 % 2.5::DOUBLE PRECISION", SpinValue::Int(1)),
+        ("5 % 2.5::DOUBLE PRECISION", SpinValue::Int(1)),
+        ("2 % 2.5::DOUBLE PRECISION", SpinValue::Int(0)),
+        ("3 % 0.4::REAL", SpinValue::Int(3)),
+        ("1.5::DOUBLE PRECISION % 3", SpinValue::Int(2)),
+    ] {
+        let mut eng = engine();
+        assert_eq!(eval_select(&mut eng, expr), want, "{expr}");
+    }
+}
+
+#[test]
+fn should_keep_numeric_family_and_mod_call_native() {
+    // 数值族参与 → fmod 口径（openGauss 数值 % / mod() 同值）；
+    // DOUBLE 结果经 from_ref 落 Decimal(…,38,6)。
+    for (expr, want) in [
+        (
+            "5.5 % 1.5::DOUBLE PRECISION",
+            SpinValue::Decimal(1_000_000, 38, 6),
+        ),
+        (
+            "mod(3, 0.4::DOUBLE PRECISION)",
+            SpinValue::Decimal(200_000, 38, 6),
+        ),
+        (
+            "mod(3, 1.5::DOUBLE PRECISION)",
+            SpinValue::Decimal(0, 38, 6),
+        ),
+    ] {
+        let mut eng = engine();
+        assert_eq!(eval_select(&mut eng, expr), want, "{expr}");
+    }
+}
+
+#[test]
+fn should_dispatch_column_operand_float_divisor_by_typeof() {
+    // acc 族不可证（列）→ typeof 分派：INTEGER 列走 int8 解析。
+    // 注：CASE 两分支类型统一为 DOUBLE（ELSE 为 fmod），int 行结果
+    // 数值等价但落 Decimal(1.0)——openGauss 返回 int8 1，PL NUMBER
+    // 变量侧数值相等。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE t_fd(x INTEGER)",
+        "INSERT INTO t_fd VALUES (3),(7)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let sql = "CREATE OR REPLACE FUNCTION f_col RETURN NUMBER IS \
+         v NUMBER; BEGIN \
+         SELECT x % 1.5::DOUBLE PRECISION INTO v FROM t_fd WHERE x = 3; \
+         RETURN v; END;";
+    eng.register(sql).unwrap();
+    // x=3 INTEGER：int8 解析 rint(1.5)=2 → 3%2=1（CASE 统一 DOUBLE → 1.0）
+    assert_eq!(
+        eng.call("f_col", &[]).unwrap().return_value,
+        Some(SpinValue::Decimal(1_000_000, 38, 6))
+    );
+}
+
+#[test]
+fn should_not_reject_legal_cast_outside_mod_operands() {
+    // 十四轮②：例程别处有 `%`/`mod`，合法 cast 不再连带误拒
+    // （外部复现：`SELECT 7 % 3` 后 `SELECT 1::NUMBER(10,0)` 注册被拒）。
+    // 注册层断言即可——`::NUMBER` 在 DuckDB 目录无此类型（KERNEL-0010），
+    // 属内核类型映射既有缺口（声明侧 NUMBER→DECIMAL 规则不覆盖 ::cast），
+    // 与本 gate 语义无关；调用期会命中该内核缺口，故只断言注册放行。
+    let mut eng = engine();
+    let sql = "CREATE OR REPLACE FUNCTION f_ns RETURN NUMBER IS \
+         a NUMBER; b NUMBER; BEGIN \
+         SELECT 7 % 3 INTO a FROM sys_dummy; \
+         SELECT 1::NUMBER(10,0) INTO b FROM sys_dummy; \
+         RETURN a; END;";
+    eng.register(sql).unwrap();
+}
+
+#[test]
+fn should_reject_float_divisor_with_aggregate_operand() {
+    // unsafe + 族不可证 → BIZ-0136（typeof 分派会二次求值聚合）
+    let mut eng = engine();
+    let sql = "CREATE OR REPLACE FUNCTION f_ag RETURN NUMBER IS \
+         v NUMBER; BEGIN \
+         SELECT COUNT(*) % 0.4::DOUBLE PRECISION INTO v FROM sys_dummy; \
+         RETURN v; END;";
+    let err = eng.register(sql).unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136", "{err}");
+}
+
+#[test]
+fn should_not_panic_on_extreme_exponent_divisor() {
+    // 十四轮④：极端指数字面量不得 panic（i64::MIN 指数下溢方向 →
+    // 值≈0 → 零模返回被除数）。
+    let mut eng = engine();
+    // 下溢字面量经 DuckDB 得 0.0（DOUBLE）→ CASE 统一 DOUBLE → 1.0
+    let got = eval_select(&mut eng, "1 % 1.0e-9223372036854775808");
+    assert_eq!(got, SpinValue::Decimal(1_000_000, 38, 6));
 }

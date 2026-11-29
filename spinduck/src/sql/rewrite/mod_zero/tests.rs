@@ -458,9 +458,12 @@ fn should_chain_multiword_typecast_as_percent_operand() {
     // `1::DOUBLE PRECISION % 0`：多词类型名（DOUBLE PRECISION）整体属
     // 主元——外层 % 0 成链（旧实现只消费一个类型词，PRECISION 留在
     // 边界外 → % 漏改写静默 NULL，参照 1）。
+    // 十四轮③：`::<浮点族>` 字面量被除数同样经 rint int8 解析——
+    // `1::DP % 0` → `1 % 0`（rint(1.0)=1；`1.5::DP % 0` → `2 % 0`，
+    // 被除数侧 int8 语义对零除数同样生效，MOD(2,0)=2）。
     assert_eq!(
         rewrite_mod_zero("SELECT 1::DOUBLE PRECISION % 0").unwrap(),
-        format!("SELECT {}", bound("1::DOUBLE PRECISION", "0"))
+        format!("SELECT {}", bound("1", "0"))
     );
     assert_eq!(
         rewrite_mod_zero("SELECT x::DOUBLE PRECISION % 0").unwrap(),
@@ -583,4 +586,222 @@ fn should_consume_multiword_type_suffix_with_params() {
     let s = type_suffix_at("::CHARACTER VARYING(20)", &toks, 1).unwrap();
     assert_eq!(s.name, "CHARACTER VARYING");
     assert_eq!(s.params, Some(vec![20]));
+}
+
+// ── 十四轮复审③：int % 浮点族 的 openGauss int8 解析 ──
+// openGauss A 容器实测：`%` 在整数族与浮点族（REAL/DOUBLE PRECISION/
+// FLOAT）操作数间按 int8%int8 解析——浮点侧 rint（IEEE 半数向偶）转
+// int8，MOD(n,0)=n 保留。三族三值互异：int%DP / 数值% / mod()。
+// 数值族（DECIMAL/NUMERIC/NUMBER）参与时仍走数值口径。
+
+#[test]
+fn should_plan_float_literal_rint_values() {
+    use FloatLitPlan::*;
+    assert_eq!(float_lit_plan("0.4::DOUBLE PRECISION"), Rint(0));
+    assert_eq!(float_lit_plan("1.5::DOUBLE PRECISION"), Rint(2));
+    assert_eq!(float_lit_plan("2.5::DOUBLE PRECISION"), Rint(2));
+    assert_eq!(float_lit_plan("3.5::DOUBLE PRECISION"), Rint(4));
+    assert_eq!(float_lit_plan("0.5::DOUBLE PRECISION"), Rint(0)); // ties→even
+    assert_eq!(float_lit_plan("-2.5::DOUBLE PRECISION"), Rint(-2));
+    assert_eq!(float_lit_plan("7 % 2"), NotFloat);
+    assert_eq!(float_lit_plan("0.4::DECIMAL(3,1)"), NotFloat); // 数值族不走
+    assert_eq!(float_lit_plan("0.4::REAL"), Rint(0));
+    assert_eq!(float_lit_plan("x::DOUBLE PRECISION"), NotFloat); // 非字面量基底
+}
+
+#[test]
+fn should_classify_operand_type_families() {
+    use OperandFamily::*;
+    assert_eq!(literal_family("3"), Int);
+    assert_eq!(literal_family("-7"), Int);
+    assert_eq!(literal_family("1.5"), NonInt);
+    assert_eq!(literal_family("1e3"), NonInt);
+    assert_eq!(literal_family("x::BIGINT"), Int); // cast 强制类型
+    assert_eq!(literal_family("0.4::DECIMAL(3,1)"), NonInt);
+    assert_eq!(literal_family("0.4::DOUBLE PRECISION"), NonInt);
+    assert_eq!(literal_family("x"), Unknown);
+    assert_eq!(literal_family("NULL"), Unknown);
+    assert_eq!(literal_family("'a'::VARCHAR"), Unknown);
+}
+
+#[test]
+fn should_fold_int_percent_float_divisor_via_rint() {
+    // Int acc + 浮点字面量除数 → rint 整数替换进绑定形态
+    assert_eq!(
+        rewrite_mod_zero("SELECT 3 % 0.4::DOUBLE PRECISION").unwrap(),
+        format!("SELECT {}", bound("3", "0"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT 3 % 1.5::DOUBLE PRECISION").unwrap(),
+        format!("SELECT {}", bound("3", "2"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT 7 % 2.5::DOUBLE PRECISION").unwrap(),
+        format!("SELECT {}", bound("7", "2"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT 7 % 0.4::REAL").unwrap(),
+        format!("SELECT {}", bound("7", "0"))
+    );
+}
+
+#[test]
+fn should_fold_float_dividend_int_divisor_via_rint() {
+    // 对称形态：float-literal % int-family → 被除数 rint 折叠
+    // （`1.5::DP % 3` = rint(1.5)=2 % 3 = 2；openGauss 同口径）
+    assert_eq!(
+        rewrite_mod_zero("SELECT 1.5::DOUBLE PRECISION % 3").unwrap(),
+        format!("SELECT {}", bound("2", "3"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT 0.4::DOUBLE PRECISION % 3").unwrap(),
+        format!("SELECT {}", bound("0", "3"))
+    );
+}
+
+#[test]
+fn should_keep_numeric_family_percent_native() {
+    // 数值族操作数参与 → fmod 口径与 openGauss 数值族一致，原生保留
+    assert_eq!(
+        rewrite_mod_zero("SELECT 5.5 % 1.5::DOUBLE PRECISION").unwrap(),
+        format!("SELECT {}", bound("5.5", "1.5::DOUBLE PRECISION"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT 3 % 0.4").unwrap(),
+        format!("SELECT {}", bound("3", "0.4"))
+    );
+}
+
+#[test]
+fn should_keep_mod_call_float_args_native() {
+    // mod() 恒数值口径：`mod(3, 0.4::DP)` = 0.2（fmod），不做 int8 解析
+    assert_eq!(
+        rewrite_mod_zero("SELECT mod(3, 0.4::DOUBLE PRECISION)").unwrap(),
+        format!("SELECT {}", bound("3", "0.4::DOUBLE PRECISION"))
+    );
+}
+
+#[test]
+fn should_dispatch_unknown_family_operand_with_typeof() {
+    // acc 族不可证（列/表达式）→ ELSE 内嵌 typeof 分派：int 族走
+    // int8 解析、其余 fmod——绑定别名保证单次求值
+    let got = rewrite_mod_zero("SELECT x % 1.5::DOUBLE PRECISION").unwrap();
+    assert!(got.contains("typeof(__sp_mod_a)"), "{got} 缺 typeof 分派");
+    assert!(got.contains("CAST(__sp_mod_a AS BIGINT) % 2"), "{got}");
+    assert!(got.contains("__sp_mod_a % __sp_mod_b"), "{got}");
+}
+
+#[test]
+fn should_dispatch_float_divisor_inside_over_spec() {
+    // 规约内同口径：typeof 分派内联（无派生表）
+    let got =
+        rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY x % 1.5::DOUBLE PRECISION) FROM t").unwrap();
+    assert!(got.contains("typeof(x)"), "{got}");
+    assert!(got.contains("CAST(x AS BIGINT) % 2"), "{got}");
+}
+
+#[test]
+fn should_reject_float_divisor_with_untyped_unsafe_operand() {
+    // unsafe + Unknown 族 → BIZ-0136（不可重复求值，族不可证）
+    for sql in [
+        "SELECT COUNT(*) % 0.4::DOUBLE PRECISION FROM t",
+        "SELECT COUNT(*) % 1.5::DOUBLE PRECISION FROM t",
+    ] {
+        let err = rewrite_mod_zero(sql).unwrap_err();
+        assert_eq!(err.code.0, "BIZ-0136", "{sql} => {}", err.message);
+    }
+}
+
+#[test]
+fn should_reject_float_divisor_rint_out_of_int8() {
+    // rint 超 int8（openGauss 报 integer out of range）→ BIZ-0136
+    let err = rewrite_mod_zero("SELECT x % 1e300::DOUBLE PRECISION").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0136");
+}
+
+// ── 十四轮复审①：合法类型族补全（NUMBER/DEC/VARCHAR2/NVARCHAR2）──
+
+#[test]
+fn should_classify_number_and_dec_as_decimal_family() {
+    // NUMBER/DEC 按 DECIMAL 族：s 位小数舍入判零
+    assert_eq!(literal_class("0.04::NUMBER(3,1)"), LitClass::Zero);
+    assert_eq!(literal_class("0.4::NUMBER(3,1)"), LitClass::NonZero);
+    assert_eq!(literal_class("0.04::DEC(10,1)"), LitClass::Zero);
+    assert_eq!(literal_class("1::NUMBER(10,0)"), LitClass::NonZero);
+    // 裸 NUMBER/DEC 无参数组 → 两侧口径不一 → Other
+    assert_eq!(literal_class("0.4::NUMBER"), LitClass::Other);
+    assert_eq!(literal_class("0.4::DEC"), LitClass::Other);
+}
+
+#[test]
+fn should_treat_varchar2_nvarchar2_as_legal_typmod_family() {
+    // 十四轮①：VARCHAR2/NVARCHAR2/NUMBER/DEC 入合法性表（openGauss A
+    // 实测合法）——经 typemod_legal_in_text 公共面断言
+    for ok in [
+        "1::VARCHAR2(10)",
+        "1::NVARCHAR2(20)",
+        "1::NUMBER(10,0)",
+        "1::DEC(10,2)",
+        "1::VARCHAR2",
+    ] {
+        assert!(typemod_legal_in_text(ok), "{ok} 应合法");
+    }
+    for bad in [
+        "1::VARCHAR2(0)",
+        "1::NUMBER(0,0)",
+        "1::NUMBER(1001,0)",
+        "1::DECIMAL(3,1)(3,1)", // 重复组毒化仍非法
+    ] {
+        assert!(!typemod_legal_in_text(bad), "{bad} 应非法");
+    }
+}
+
+// ── 十四轮复审④：极端指数健壮性（不得 panic）──
+
+#[test]
+fn should_not_panic_on_extreme_exponent_literals() {
+    // i64::MIN 指数 + 小数位 → 旧实现 exp-frac_len 下溢 panic
+    for sql in [
+        "SELECT 1 % 1.0e-9223372036854775808",
+        "SELECT 1 % 1.0e-9223372036854775808::INTEGER",
+        "SELECT x % 1.0e-9223372036854775808::DOUBLE PRECISION",
+        "SELECT x % 1.0e+9223372036854775807::DOUBLE PRECISION",
+    ] {
+        let _ = rewrite_mod_zero(sql); // 只要求不 panic
+    }
+    // 下溢方向：值≈0 → rint 0 → int 族替换/折叠
+    assert_eq!(
+        float_lit_plan("1.0e-9223372036854775808::DOUBLE PRECISION"),
+        FloatLitPlan::Rint(0)
+    );
+    // 上溢方向：rint 超 int8 → Overflow（fold 层 BIZ-0136）
+    assert_eq!(
+        float_lit_plan("1.0e+9223372036854775807::DOUBLE PRECISION"),
+        FloatLitPlan::Overflow
+    );
+}
+
+// ── 十四轮复审②：MOD 操作数区间定位（gate 收窄依据）──
+
+#[test]
+fn should_locate_only_actual_mod_operand_regions() {
+    use super::mod_operand_regions;
+    let toks = Tokenizer::new("SELECT 7 % 3, x::INT(4) FROM t")
+        .tokenize()
+        .unwrap();
+    let regions = mod_operand_regions("SELECT 7 % 3, x::INT(4) FROM t", &toks);
+    // 只含 `7` 与 `3` 两个操作数区间；`x::INT(4)` 不在 MOD 操作数内
+    assert_eq!(regions.len(), 2, "{regions:?}");
+    // mod() 调用整体标注（实参含 typemod 证据）
+    let toks = Tokenizer::new("SELECT mod(x, 0.4::DECIMAL(3,1)(3,1)) FROM t")
+        .tokenize()
+        .unwrap();
+    let regions = mod_operand_regions("SELECT mod(x, 0.4::DECIMAL(3,1)(3,1)) FROM t", &toks);
+    assert_eq!(regions.len(), 1, "{regions:?}");
+    // 嵌套：`f(y % 1::DOUBLE PRECISION(10))` 内层 % 操作数同样定位
+    let toks = Tokenizer::new("SELECT f(y % 1::DOUBLE PRECISION(10)) FROM t")
+        .tokenize()
+        .unwrap();
+    let regions = mod_operand_regions("SELECT f(y % 1::DOUBLE PRECISION(10)) FROM t", &toks);
+    assert!(regions.len() >= 2, "{regions:?}");
 }

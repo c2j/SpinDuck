@@ -29,12 +29,16 @@ use ogsql_parser::token::{Token, TokenWithSpan};
 
 use super::concat::{can_end_operand, match_paren, maybe_typecast, primary_end, slice, splice};
 
+mod floatlit;
+mod fold;
 mod operand;
+mod typemod;
 
+pub(crate) use floatlit::{float_lit_plan, literal_family, FloatLitPlan, OperandFamily};
+use fold::fold;
 use operand::extend_postfix;
-pub(crate) use operand::{
-    literal_class, operand_unsafe, typemod_legal_in_text, typemod_legal_in_tokens, LitClass,
-};
+pub(crate) use operand::{literal_class, operand_unsafe, LitClass};
+pub(crate) use typemod::{mod_operand_regions, typemod_legal_in_text, typemod_legal_in_tokens};
 
 /// 文本内 `%` 中缀与 `mod(a, b)` 调用 → 零模守卫形态；无法识别操作数形态时保持原文。
 ///
@@ -262,7 +266,7 @@ fn mod_call_span(
         span: (
             toks[i].span.start,
             toks[close - 1].span.end,
-            fold(&[a, b], spec)?,
+            fold(&[a, b], spec, true)?,
         ),
         next: close,
     }))
@@ -295,76 +299,10 @@ fn chain_span(
         span: (
             toks[first].span.start,
             toks[cursor - 1].span.end,
-            fold(&operands, spec)?,
+            fold(&operands, spec, false)?,
         ),
         next: cursor,
     }))
-}
-
-/// `(a % b % c)` 左结合折成嵌套零模守卫（产物不含 `mod(`，见模块头注释）。
-///
-/// 每层用标量子查询把操作数绑定到派生表列：`acc`/`b` 各出现一次，
-/// CASE 只引用别名——易变操作数（nextval/random/UDF）只求值一次，
-/// 链式输出规模线性（旧实现文本双份复制 → 2^k 膨胀 + 副作用双求值，
-/// 三轮复审阻断 2）。语义与 `CASE WHEN b = 0 THEN a ELSE a % b END` 等价：
-/// `_b` 为 NULL 时条件非真走 ELSE，`_a % _b` 得 NULL，NULL 传播不变。
-///
-/// 聚合/窗口/子查询操作数（unsafe_ctx）不能进派生表（V61 三轮复审阻断）：
-/// 按除数可证明性分流——字面量 0 退化为被除数、非零数值/NULL 字面量走
-/// 内核原生 `%`、其余显式 BIZ-0136。unsafe 一旦出现，acc 侧保持 unsafe
-/// （绑定产物内嵌该操作数）。
-fn fold(operands: &[Operand], spec: bool) -> Result<String, EngineError> {
-    if spec {
-        return fold_in_spec(operands);
-    }
-    let mut acc = operands[0].text.clone();
-    let mut acc_unsafe = operands[0].unsafe_ctx;
-    for op in &operands[1..] {
-        if acc_unsafe || op.unsafe_ctx {
-            acc = match literal_class(&op.text) {
-                LitClass::Zero => acc,
-                LitClass::NonZero | LitClass::Null => format!("{acc} % {}", op.text),
-                LitClass::Other => {
-                    return Err(EngineError::business(
-                        136,
-                        "MOD zero-guard: aggregate/window/subquery operand \
-                         with non-literal divisor",
-                    ));
-                }
-            };
-        } else {
-            acc = format!(
-                "(SELECT CASE WHEN __sp_mod_b = 0 THEN __sp_mod_a \
-                 ELSE __sp_mod_a % __sp_mod_b END \
-                 FROM (SELECT {acc} AS __sp_mod_a, {} AS __sp_mod_b) AS __sp_mod_t)",
-                op.text
-            );
-        }
-        acc_unsafe |= op.unsafe_ctx;
-    }
-    Ok(acc)
-}
-
-/// 规约（spec）模式折叠：操作数不动位置，永不进派生表——只按除数
-/// 字面量可证明性做纯文本处理。`a % 0` → `a`（MOD(n,0)=n 精确）；
-/// 非零/NULL 字面量保留内核原生 `%`（两口径一致）；变量/表达式除数
-/// 无法证明 ≠0 → BIZ-0136，不静默回落内核 NULL 语义（五轮复审阻断）。
-fn fold_in_spec(operands: &[Operand]) -> Result<String, EngineError> {
-    let mut acc = operands[0].text.clone();
-    for op in &operands[1..] {
-        acc = match literal_class(&op.text) {
-            LitClass::Zero => acc,
-            LitClass::NonZero | LitClass::Null => format!("{acc} % {}", op.text),
-            LitClass::Other => {
-                return Err(EngineError::business(
-                    136,
-                    "MOD zero-guard: non-literal divisor inside window/aggregate \
-                     spec (derived-table binding unavailable)",
-                ));
-            }
-        };
-    }
-    Ok(acc)
 }
 
 /// 拆 `[from, to)` 内顶层逗号分隔的实参词元区间（括号深度计）。
