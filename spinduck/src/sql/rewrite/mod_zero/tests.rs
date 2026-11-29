@@ -303,3 +303,85 @@ fn should_treat_keyword_call_as_complete_primary() {
         format!("SELECT {}", bound("coalesce(x, 0)", "3"))
     );
 }
+
+// ── 七轮复审阻断：typecast 后缀（::TYPE）与 +/- 一二元判定 ──
+
+#[test]
+fn should_include_typecast_suffix_in_mod_call_chain_operand() {
+    // `mod(x, 2)::INTEGER % 0`：mod() 闭括号与 % 之间插 ::TYPE——用完整
+    // 主元边界（typecast + postfix）判定 % 接续，mod() 含后缀作左操作数
+    // （旧实现只看紧邻词元 → 外层 % 0 漏改写静默 NULL）。
+    // 内层 mod 递归改写后 ::INTEGER 保留在操作数尾部。
+    let inner = format!("{}::INTEGER", bound("x", "2"));
+    assert_eq!(
+        rewrite_mod_zero("SELECT mod(x, 2)::INTEGER % 0").unwrap(),
+        format!("SELECT {}", bound(&inner, "0"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT mod(x, 2)::INTEGER % 3").unwrap(),
+        format!("SELECT {}", bound(&inner, "3"))
+    );
+}
+
+#[test]
+fn should_chain_typecasted_primary_as_percent_operand() {
+    // 普通主元的 ::TYPE 后缀本就在 primary_end 边界内——钉住不回退：
+    // `x::int % 0`、`'7'::int % 0`、带精度 `x::decimal(10,2) % 0`。
+    assert_eq!(
+        rewrite_mod_zero("SELECT x::int % 0").unwrap(),
+        format!("SELECT {}", bound("x::int", "0"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT '7'::int % 0").unwrap(),
+        format!("SELECT {}", bound("'7'::int", "0"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT x::decimal(10,2) % 0").unwrap(),
+        format!("SELECT {}", bound("x::decimal(10,2)", "0"))
+    );
+}
+
+#[test]
+fn should_classify_typecasted_zero_literal_divisor() {
+    // 除数 `0::int`：literal_class 剥 ::TYPE 后缀 → Zero → % 0 守卫照常
+    // （`x % 0::int` 的 0::int 求值即 0）。
+    assert_eq!(
+        rewrite_mod_zero("SELECT x % 0::int").unwrap(),
+        format!("SELECT {}", bound("x", "0::int"))
+    );
+    // `2::int` 非零字面量 → 仍走绑定形态（NonZero 不在 unsafe 分流内）
+    assert_eq!(
+        rewrite_mod_zero("SELECT x % 2::int").unwrap(),
+        format!("SELECT {}", bound("x", "2::int"))
+    );
+}
+
+#[test]
+fn should_treat_minus_after_typecast_operand_as_binary() {
+    // `'10000'::INTEGER - 7 % 1000`：typecast 类型词 Keyword 是操作数
+    // 结尾——二元 - 须跳过，% 链左操作数是 `7` 而非 `- (7)`。
+    // 旧实现误判一元：primary_end 从 `-` 起吞 `(x*7)` 作左操作数，
+    // 产物 `'10000'::INTEGER (SELECT …)` 缺运算符 → KERNEL-0010。
+    assert_eq!(
+        rewrite_mod_zero("SELECT '10000'::INTEGER - 7 % 1000").unwrap(),
+        format!("SELECT '10000'::INTEGER - {}", bound("7", "1000"))
+    );
+    // expr::TYPE - expr 同口径
+    assert_eq!(
+        rewrite_mod_zero("SELECT x::int - y % 0").unwrap(),
+        format!("SELECT x::int - {}", bound("y", "0"))
+    );
+}
+
+#[test]
+fn should_keep_unary_minus_after_operator_or_keyword_boundary() {
+    // 一元 - 的前置词元（运算符/左括号/子句关键字序列）不得误判二元：
+    // `a * -x % 0` 的 % 左操作数是 `-x`（一元整体）。
+    // （WHERE/SELECT 等 Keyword 现在也算操作数结尾——见 can_end_operand
+    // 口径：Keyword 可结尾 typecast 类型名/NULL/END；子句关键字后的
+    // 一元 +/- 由值等价性兜底，见实现注释。）
+    assert_eq!(
+        rewrite_mod_zero("SELECT a * -x % 0").unwrap(),
+        format!("SELECT a * {}", bound("-x", "0"))
+    );
+}

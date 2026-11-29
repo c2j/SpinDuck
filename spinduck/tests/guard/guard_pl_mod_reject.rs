@@ -561,3 +561,37 @@ fn should_fold_zero_mod_after_keyword_call() {
         Some(SpinValue::Int(7))
     );
 }
+
+#[test]
+fn should_chain_typecasted_mod_call_as_percent_operand() {
+    // 七轮复审阻断 1：`mod(1, 2)::INTEGER % 0`——mod() 闭括号与 % 之间
+    // 插 ::TYPE 类型后缀，旧实现只看紧邻词元判 % → 外层 % 0 漏改写
+    // 静默走内核 NULL（参照 openGauss A=1）。mod() 含类型后缀是完整
+    // 左操作数继续 % 链：% 0 返回被除数 = mod(1,2)::int = 1。
+    let mut eng = engine();
+    let sql = "CREATE OR REPLACE FUNCTION f_tc RETURN NUMBER IS \
+         v NUMBER; BEGIN \
+         SELECT mod(1, 2)::INTEGER % 0 INTO v FROM sys_dummy; RETURN v; END;";
+    eng.register(sql).unwrap();
+    assert_eq!(
+        eng.call("f_tc", &[]).unwrap().return_value,
+        Some(SpinValue::Int(1))
+    );
+}
+
+#[test]
+fn should_treat_minus_after_typecast_literal_as_binary() {
+    // 七轮复审阻断 2：`'10000'::INTEGER - 7 % 1000`——typecast 类型词
+    // （INTEGER 是 Keyword）是操作数结尾，二元 - 不得误判一元吞入
+    // % 左操作数（旧产物 `'10000'::INTEGER (SELECT …)` 非法 SQL；
+    // 参照 10000 - (7 % 1000) = 9993）。
+    let mut eng = engine();
+    let sql = "CREATE OR REPLACE FUNCTION f_tm RETURN NUMBER IS \
+         v NUMBER; BEGIN \
+         SELECT '10000'::INTEGER - 7 % 1000 INTO v FROM sys_dummy; RETURN v; END;";
+    eng.register(sql).unwrap();
+    assert_eq!(
+        eng.call("f_tm", &[]).unwrap().return_value,
+        Some(SpinValue::Int(9993))
+    );
+}

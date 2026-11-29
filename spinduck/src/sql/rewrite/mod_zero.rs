@@ -27,7 +27,7 @@ use crate::error::EngineError;
 use ogsql_parser::token::tokenizer::Tokenizer;
 use ogsql_parser::token::{Token, TokenWithSpan};
 
-use super::concat::{match_paren, primary_end, slice, splice};
+use super::concat::{can_end_operand, match_paren, maybe_typecast, primary_end, slice, splice};
 
 mod operand;
 
@@ -100,9 +100,15 @@ fn mod_spans(text: &str, toks: &[TokenWithSpan], spec: bool) -> Result<Vec<Span>
             // i 跳到闭括号之后，外层 % 漏改写静默走内核 NULL。后随 `%`
             // 时按链处理：operand_of 递归改写 mod 调用本体，unsafe/字面量
             // 分流对新链位置照常适用。
+            // 七轮复审阻断 1：% 判定用**完整主元边界**——mod() 闭括号后的
+            // `::TYPE` 类型后缀与聚合/窗口 postfix 仍属该操作数，
+            // `mod(x,2)::int % 0` 的 % 同样成链（只看紧邻词元会漏改写）。
             if let Some(close) = match_paren(toks, i + 1) {
-                if is_percent(toks.get(close)) {
-                    if let Some(sp) = chain_span(text, toks, i, close, spec)? {
+                let operand_end = maybe_typecast(toks, close)
+                    .map(|t| extend_postfix(text, toks, t))
+                    .unwrap_or(close);
+                if is_percent(toks.get(operand_end)) {
+                    if let Some(sp) = chain_span(text, toks, i, operand_end, spec)? {
                         out.push(sp.span);
                         i = sp.next;
                         continue;
@@ -169,25 +175,21 @@ fn mod_spans(text: &str, toks: &[TokenWithSpan], spec: bool) -> Result<Vec<Span>
     Ok(out)
 }
 
-/// 二元 `+/-`：词元是 Plus/Minus 且前一非注释词元是操作数结尾（一元场景的前
-/// 一词元必然是运算符/关键字/左括号/行首）。
-fn is_binary_plus_or_minus(_text: &str, toks: &[TokenWithSpan], i: usize) -> bool {
+/// 二元 `+/-`：词元是 Plus/Minus 且前一非注释词元能结尾一个操作数
+/// （一元场景的前一词元必然是运算符/分隔符/左括号/行首/子句关键字）。
+/// 七轮复审阻断 2：结尾判定复用主元边界口径 `can_end_operand`——
+/// `'10000'::INTEGER - …` 的 typecast 类型词是 Keyword，旧手工枚举
+/// （Ident/QuotedIdent/Integer/Float/RParen）漏认 → 二元 - 误判一元、
+/// 被 primary_end 从 `-` 起吞成 % 左操作数 → 产物缺运算符 KERNEL-0010；
+/// 参数（Param/JdbcParam/…）等可结束表达式词元同口径补全。
+fn is_binary_plus_or_minus(text: &str, toks: &[TokenWithSpan], i: usize) -> bool {
     if !matches!(toks[i].token, Token::Plus | Token::Minus) {
         return false;
     }
     for t in toks[..i].iter().rev() {
         match &t.token {
             Token::Comment(_) | Token::Hint(_) => continue,
-            tok => {
-                return matches!(
-                    tok,
-                    Token::Ident(_)
-                        | Token::QuotedIdent(_)
-                        | Token::Integer(_)
-                        | Token::Float(_)
-                        | Token::RParen
-                );
-            }
+            _ => return can_end_operand(text, t),
         }
     }
     false

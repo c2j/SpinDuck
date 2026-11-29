@@ -209,36 +209,62 @@ pub(crate) enum LitClass {
     Other,
 }
 
-/// 剥掉整体包裹的冗余括号后分类（`(2)` 视同 `2`）。
+/// 剥掉整体包裹的冗余括号与 `::TYPE[(…)]` 类型后缀后分类
+/// （`(2)`/`2::int`/`(0)::int` 视同 `2`/`0`——七轮复审阻断 1 矩阵口径）。
 pub(crate) fn literal_class(text: &str) -> LitClass {
-    let mut t = text.trim();
+    let Ok(toks) = Tokenizer::new(text).tokenize() else {
+        return LitClass::Other;
+    };
+    let mut sig: Vec<usize> = (0..toks.len())
+        .filter(|&j| {
+            !matches!(
+                toks[j].token,
+                Token::Comment(_) | Token::Hint(_) | Token::Eof
+            )
+        })
+        .collect();
     loop {
-        let Ok(toks) = Tokenizer::new(t).tokenize() else {
-            return LitClass::Other;
-        };
-        let sig: Vec<usize> = (0..toks.len())
-            .filter(|&j| {
-                !matches!(
-                    toks[j].token,
-                    Token::Comment(_) | Token::Hint(_) | Token::Eof
-                )
-            })
-            .collect();
+        // 剥 `::TYPE[(…)]` 类型后缀：Typecast 之后只允许类型名词元与
+        // 可选 `(精度,标度)` 参数组——`0::int`/`0::decimal(10,2)` 与字面量
+        // `0` 同零性；剥不净（尾部有非类型词元）则不剥、走常规分类
+        if let Some(p) = sig
+            .iter()
+            .rposition(|&j| matches!(toks[j].token, Token::Typecast))
+        {
+            let tail = &sig[p + 1..];
+            let typeish = !tail.is_empty()
+                && tail.iter().all(|&j| {
+                    matches!(
+                        toks[j].token,
+                        Token::Ident(_)
+                            | Token::QuotedIdent(_)
+                            | Token::Keyword(_)
+                            | Token::LParen
+                            | Token::RParen
+                            | Token::Comma
+                            | Token::Integer(_)
+                            | Token::Float(_)
+                    )
+                });
+            if typeish {
+                sig.truncate(p);
+                continue;
+            }
+        }
+        if sig.len() >= 2
+            && matches!(toks[sig[0]].token, Token::LParen)
+            && matches!(toks[*sig.last().unwrap()].token, Token::RParen)
+            && match_paren(&toks, sig[0]) == Some(sig[sig.len() - 1] + 1)
+        {
+            sig.remove(0);
+            sig.pop();
+            continue;
+        }
         if sig.is_empty() {
             return LitClass::Other;
         }
-        let (first, last) = (sig[0], *sig.last().unwrap());
-        // 首尾词元是配对的整体包裹括号 → 剥壳再判
-        if sig.len() >= 2
-            && matches!(toks[first].token, Token::LParen)
-            && matches!(toks[last].token, Token::RParen)
-            && match_paren(&toks, first) == Some(last + 1)
-        {
-            t = t[toks[first].span.end..toks[last].span.start].trim();
-            continue;
-        }
         let refs: Vec<&TokenWithSpan> = sig.iter().map(|&j| &toks[j]).collect();
-        return classify_tokens(t, &refs);
+        return classify_tokens(text, &refs);
     }
 }
 

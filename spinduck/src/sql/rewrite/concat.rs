@@ -252,7 +252,7 @@ const KEYWORD_NON_CALL: &[&str] = &[
 ];
 
 /// `::type` 后缀（如 `x::varchar`、`x::decimal(18,2)`）并入主元。
-fn maybe_typecast(toks: &[TokenWithSpan], mut j: usize) -> Option<usize> {
+pub(super) fn maybe_typecast(toks: &[TokenWithSpan], mut j: usize) -> Option<usize> {
     while matches!(toks.get(j).map(|t| &t.token), Some(Token::Typecast)) {
         j += 1;
         match toks.get(j).map(|t| &t.token) {
@@ -266,6 +266,60 @@ fn maybe_typecast(toks: &[TokenWithSpan], mut j: usize) -> Option<usize> {
         }
     }
     Some(j)
+}
+
+/// 词元是否可能**结尾一个操作数**（一元/二元 `+/-` 判定用，V61 七轮
+/// 阻断 2）。非 Keyword 词元与 `primary_end` 可产出的结尾词元同口径：
+/// 字面量/参数/标识符/右括号/右中括号能结尾；运算符/分隔符/左括号/
+/// Star（`a *` 是乘号不是 `t.*` 结尾）/Eof/注释不能。
+/// Keyword 按词判定：子句/构造关键字（`KEYWORD_NON_CALL` 同族）不能
+/// 结尾；typecast 类型名（INTEGER/VARCHAR/…）、NULL/TRUE/FALSE、
+/// CASE…END 的 END 可以——`'10000'::INTEGER - …` 的类型词是 Keyword，
+/// 旧手工枚举漏认会把二元 `-` 误判一元吞进 % 左操作数（产物缺运算符
+/// → KERNEL-0010）；`SELECT -7 % 3` 的 SELECT 则必须仍判一元。
+pub(super) fn can_end_operand(text: &str, tws: &TokenWithSpan) -> bool {
+    if let Token::Keyword(_) = &tws.token {
+        let w = word(text, tws);
+        return w == "END" || !KEYWORD_NON_CALL.contains(&w.as_str());
+    }
+    !matches!(
+        &tws.token,
+        Token::Eof
+            | Token::Op(_)
+            | Token::OpLe
+            | Token::OpNe
+            | Token::OpShiftL
+            | Token::OpGe
+            | Token::OpShiftR
+            | Token::OpArrow
+            | Token::OpJsonArrow
+            | Token::OpNe2
+            | Token::OpDblBang
+            | Token::OpConcat
+            | Token::Typecast
+            | Token::DotDot
+            | Token::ColonEquals
+            | Token::ParamEquals
+            | Token::PlusJoin
+            | Token::LParen
+            | Token::LBracket
+            | Token::Comma
+            | Token::Semicolon
+            | Token::Colon
+            | Token::Dot
+            | Token::Plus
+            | Token::Minus
+            | Token::Star
+            | Token::Slash
+            | Token::Percent
+            | Token::Caret
+            | Token::Lt
+            | Token::Gt
+            | Token::Eq
+            | Token::At
+            | Token::Comment(_)
+            | Token::Hint(_)
+    )
 }
 
 /// 括号配对：`open` 处为 `(`，返回匹配 `)` 的**后一个**下标。
