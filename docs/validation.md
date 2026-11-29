@@ -6486,3 +6486,26 @@ fold 与 ast.rs MOD 分支同口径分流：
   `should_resolve_int_percent_float_divisor_like_gaussdb` 等）；
   `dialect.rs` 收窄守护（MOD 操作数外合法 typemod 不误拒）。
   红→绿实测：修复前 `3 % 0.4::DP` 走数值 `%` 得 0.2（应为 3）。
+
+### 十五轮阻断：括号包裹浮点 cast 操作数漏 int8 解析（修复 `264dd9e`）
+
+- 复审报告 DP 除数形态系统性 1/10 偏差。本仓对 `::DOUBLE PRECISION`/
+  `::REAL`/`::FLOAT`/`::FLOAT8` 全拼写、SELECT INTO/PL 表达式/EXECUTE
+  IMMEDIATE/窗口规约/WHERE 列表/列操作数（typeof 分派）/set-oriented
+  三模式共 40+ 变体逐一实测，裸形态全部返回容器值（`3 % 0.4::DP`=3、
+  `3 % 1.5::DP`=1、`7 % 0.4::DP`=7、`5 % 1.5::DP`=1、`2 % 2.5::DP`=0、
+  `5.5 % 1.5::DP`=1.0），1/10 读数无法复现；`::DP` 简写在 openGauss
+  与 SpinDuck 均为非法类型名（KERNEL-0010/语法错误），非有效形态。
+- **实测定位到的真实缺口**：整体括号包裹的 cast 操作数
+  `(0.4::DOUBLE PRECISION)`/`((1.5::DOUBLE PRECISION))`——
+  `float_lit_plan`/`literal_family` 在 Typecast 分析前未剥整体括号，
+  尾词元 RParen 越出 `type_suffix_at` 的 `suffix.end` → 判
+  NotFloat/Unknown → 落内核 fmod（`3 % (0.4::DP)` 得 0.2、
+  `3 % (1.5::DP)` 得 0.0，而非 int8 解析的 3/1）。
+- 修复：`floatlit.rs` 两个入口在 sig 过滤后先 `strip_parens`
+  （与 `numeric_literal_parts`/`literal_class` 同口径）——括号
+  不改变值，`(0.4::DP)` 与裸形态完全同口径走 rint/int8 解析。
+- 守护：`mod_zero` 单测 +9（paren 形态 plan/family/rewrite 三层，
+  红→绿实测：修复前 `(0.4::DP)` → NotFloat）；`guard_pl_mod_reject`
+  e2e 矩阵 +7 格（容器参照值逐点对齐）。CLI 端到端复核：paren
+  六格 RETURN 3/1/7/1/1/0 与容器一致。
