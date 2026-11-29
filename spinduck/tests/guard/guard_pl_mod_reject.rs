@@ -933,6 +933,14 @@ fn should_resolve_int_percent_float_divisor_like_gaussdb() {
         ("2 % 2.5::DOUBLE PRECISION", SpinValue::Int(0)),
         ("3 % 0.4::REAL", SpinValue::Int(3)),
         ("1.5::DOUBLE PRECISION % 3", SpinValue::Int(2)),
+        // 十五轮阻断：整体括号包裹的 cast 除数同走 int8 解析
+        ("3 % (0.4::DOUBLE PRECISION)", SpinValue::Int(3)),
+        ("3 % ((1.5::DOUBLE PRECISION))", SpinValue::Int(1)),
+        ("7 % (0.4::DOUBLE PRECISION)", SpinValue::Int(7)),
+        ("5 % (1.5::DOUBLE PRECISION)", SpinValue::Int(1)),
+        ("3 % (2.5::DOUBLE PRECISION)", SpinValue::Int(1)),
+        ("2 % (2.5::DOUBLE PRECISION)", SpinValue::Int(0)),
+        ("(3) % (1.5::DOUBLE PRECISION)", SpinValue::Int(1)),
     ] {
         let mut eng = engine();
         assert_eq!(eval_select(&mut eng, expr), want, "{expr}");

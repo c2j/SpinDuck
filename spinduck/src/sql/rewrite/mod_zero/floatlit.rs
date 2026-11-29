@@ -55,6 +55,10 @@ pub(crate) fn float_lit_plan(text: &str) -> FloatLitPlan {
             )
         })
         .collect();
+    // 整体括号包裹不改变值：`(0.4::DP)`/`((1.5::DP))` 与裸形态同口径
+    // （十五轮阻断——旧实现尾词元 RParen 越出 suffix.end 判 NotFloat，
+    // 落内核 fmod 得 0.2 而非 openGauss int8 解析的 3）。
+    let sig = strip_parens(&toks, &sig);
     let Some(p) = sig
         .iter()
         .rposition(|&j| matches!(toks[j].token, Token::Typecast))
@@ -144,6 +148,8 @@ pub(crate) fn literal_family(text: &str) -> OperandFamily {
             )
         })
         .collect();
+    // 与 float_lit_plan 同口径：整体括号先剥（`(x::BIGINT)` 属 Int 族）
+    let sig = strip_parens(&toks, &sig);
     if let Some(p) = sig
         .iter()
         .rposition(|&j| matches!(toks[j].token, Token::Typecast))
@@ -172,7 +178,7 @@ pub(crate) fn literal_family(text: &str) -> OperandFamily {
         }
         return OperandFamily::Unknown;
     }
-    let base = strip_parens(&toks, &sig);
+    let base = strip_parens(&toks, sig);
     match base {
         [j] => match &toks[*j].token {
             Token::Integer(_) => OperandFamily::Int,

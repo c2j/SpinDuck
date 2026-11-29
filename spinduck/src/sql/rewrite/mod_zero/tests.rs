@@ -607,6 +607,13 @@ fn should_plan_float_literal_rint_values() {
     assert_eq!(float_lit_plan("0.4::DECIMAL(3,1)"), NotFloat); // 数值族不走
     assert_eq!(float_lit_plan("0.4::REAL"), Rint(0));
     assert_eq!(float_lit_plan("x::DOUBLE PRECISION"), NotFloat); // 非字面量基底
+                                                                 // 十五轮阻断：整体括号包裹的 cast 操作数同样走 int8 解析——
+                                                                 // `(0.4::DP)` 与裸形态语义等价，旧实现尾词元 RParen 越出
+                                                                 // suffix.end 判 NotFloat → 落内核 fmod（`3 % (0.4::DP)` 得 0.2
+                                                                 // 而非 3）。
+    assert_eq!(float_lit_plan("(0.4::DOUBLE PRECISION)"), Rint(0));
+    assert_eq!(float_lit_plan("((1.5::DOUBLE PRECISION))"), Rint(2));
+    assert_eq!(float_lit_plan("(0.4)::DOUBLE PRECISION"), Rint(0));
 }
 
 #[test]
@@ -622,6 +629,9 @@ fn should_classify_operand_type_families() {
     assert_eq!(literal_family("x"), Unknown);
     assert_eq!(literal_family("NULL"), Unknown);
     assert_eq!(literal_family("'a'::VARCHAR"), Unknown);
+    // 括号包裹同口径：`(0.4::DP)` 属浮点族、`(x::BIGINT)` 属整数族
+    assert_eq!(literal_family("(0.4::DOUBLE PRECISION)"), NonInt);
+    assert_eq!(literal_family("(x::BIGINT)"), Int);
 }
 
 #[test]
@@ -642,6 +652,19 @@ fn should_fold_int_percent_float_divisor_via_rint() {
     assert_eq!(
         rewrite_mod_zero("SELECT 7 % 0.4::REAL").unwrap(),
         format!("SELECT {}", bound("7", "0"))
+    );
+    // 括号包裹除数同走 rint 整数替换（十五轮阻断守护）
+    assert_eq!(
+        rewrite_mod_zero("SELECT 3 % (0.4::DOUBLE PRECISION)").unwrap(),
+        format!("SELECT {}", bound("3", "0"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT 3 % ((1.5::DOUBLE PRECISION))").unwrap(),
+        format!("SELECT {}", bound("3", "2"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT (3) % (1.5::DOUBLE PRECISION)").unwrap(),
+        format!("SELECT {}", bound("(3)", "2"))
     );
 }
 
