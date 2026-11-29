@@ -385,3 +385,91 @@ fn should_keep_unary_minus_after_operator_or_keyword_boundary() {
         format!("SELECT a * {}", bound("-x", "0"))
     );
 }
+
+// ── 八轮复审阻断：cast 后零性 + 多词类型名 ──
+
+#[test]
+fn should_classify_integer_family_cast_by_rounded_value() {
+    // 整数族 cast 四舍五入（向零远离，DuckDB/openGauss 同口径）：
+    // `0.4::INTEGER` → 0 → Zero（参照 COUNT(*)%0.4::INTEGER=3 非 NULL）；
+    // `0.5::INTEGER` → 1、`1.5::INTEGER` → 2、`-0.4::BIGINT` → 0。
+    assert_eq!(literal_class("0.4::INTEGER"), LitClass::Zero);
+    assert_eq!(literal_class("0.4::INT"), LitClass::Zero);
+    assert_eq!(literal_class("-0.4::BIGINT"), LitClass::Zero);
+    assert_eq!(literal_class("0.5::INTEGER"), LitClass::NonZero);
+    assert_eq!(literal_class("1.5::INTEGER"), LitClass::NonZero);
+    assert_eq!(literal_class("2::INT"), LitClass::NonZero);
+}
+
+#[test]
+fn should_classify_decimal_cast_by_scale() {
+    // DECIMAL/NUMERIC(p,s) 按 s 位小数舍入判零：0.04::decimal(10,1)=0.0
+    // → Zero；0.05::decimal(10,1)=0.1 → NonZero；DECIMAL(p) 即 s=0。
+    // 无 (p,s) 的裸 DECIMAL 内核口径不一（DuckDB=DECIMAL(18,3)、
+    // openGauss=不受限 numeric）→ 无法证明 → Other。
+    assert_eq!(literal_class("0.04::DECIMAL(10,1)"), LitClass::Zero);
+    assert_eq!(literal_class("0.05::DECIMAL(10,1)"), LitClass::NonZero);
+    assert_eq!(literal_class("0.4::DECIMAL(10)"), LitClass::Zero);
+    assert_eq!(literal_class("0.4::DECIMAL"), LitClass::Other);
+    assert_eq!(literal_class("0.4::NUMERIC(20,2)"), LitClass::NonZero);
+}
+
+#[test]
+fn should_classify_float_family_cast_as_value_preserving() {
+    // 浮点族 cast 保值：0.4::DOUBLE PRECISION=0.4 → NonZero；
+    // `1::DOUBLE PRECISION` 多词类型名整体识别（八轮阻断 2 同口径）。
+    assert_eq!(literal_class("0.4::DOUBLE PRECISION"), LitClass::NonZero);
+    assert_eq!(literal_class("1::DOUBLE PRECISION"), LitClass::NonZero);
+    assert_eq!(literal_class("0.0::FLOAT"), LitClass::Zero);
+    // 下溢不可证（1e-50::REAL → 0.0）→ Other；非数值基底/未知类型 → Other
+    assert_eq!(literal_class("1e-50::REAL"), LitClass::Other);
+    assert_eq!(literal_class("x::int"), LitClass::Other);
+    assert_eq!(literal_class("NULL::int"), LitClass::Null);
+    assert_eq!(literal_class("0.4::VARCHAR"), LitClass::Other);
+}
+
+#[test]
+fn should_reduce_aggregate_operand_with_casted_fractional_zero() {
+    // COUNT(*) % 0.4::INTEGER：除数 cast 后为 0 → 退化为被除数
+    // （参照 3；旧实现 literal_class 剥 cast 按 0.4 判 NonZero →
+    // 原生 % → NULL）。
+    assert_eq!(
+        rewrite_mod_zero("SELECT COUNT(*) % 0.4::INTEGER FROM t").unwrap(),
+        "SELECT COUNT(*) FROM t"
+    );
+    // 0.5::INTEGER cast 后为 1（非零）→ 原生 % 保留
+    assert_eq!(
+        rewrite_mod_zero("SELECT COUNT(*) % 0.5::INTEGER FROM t").unwrap(),
+        "SELECT COUNT(*) % 0.5::INTEGER FROM t"
+    );
+}
+
+#[test]
+fn should_fold_casted_fractional_zero_inside_over_spec() {
+    // 规约内同口径：`x % 0.4::INTEGER` → `x`（除数 cast 后为 0）
+    assert_eq!(
+        rewrite_mod_zero("SELECT SUM(x) OVER (ORDER BY x % 0.4::INTEGER) FROM t").unwrap(),
+        "SELECT SUM(x) OVER (ORDER BY x) FROM t"
+    );
+}
+
+#[test]
+fn should_chain_multiword_typecast_as_percent_operand() {
+    // `1::DOUBLE PRECISION % 0`：多词类型名（DOUBLE PRECISION）整体属
+    // 主元——外层 % 0 成链（旧实现只消费一个类型词，PRECISION 留在
+    // 边界外 → % 漏改写静默 NULL，参照 1）。
+    assert_eq!(
+        rewrite_mod_zero("SELECT 1::DOUBLE PRECISION % 0").unwrap(),
+        format!("SELECT {}", bound("1::DOUBLE PRECISION", "0"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT x::DOUBLE PRECISION % 0").unwrap(),
+        format!("SELECT {}", bound("x::DOUBLE PRECISION", "0"))
+    );
+    // mod() 混合链同口径：`mod(x,2)::DOUBLE PRECISION % 0`
+    let inner = format!("{}::DOUBLE PRECISION", bound("x", "2"));
+    assert_eq!(
+        rewrite_mod_zero("SELECT mod(x, 2)::DOUBLE PRECISION % 0").unwrap(),
+        format!("SELECT {}", bound(&inner, "0"))
+    );
+}

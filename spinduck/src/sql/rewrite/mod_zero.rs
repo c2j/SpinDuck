@@ -104,7 +104,7 @@ fn mod_spans(text: &str, toks: &[TokenWithSpan], spec: bool) -> Result<Vec<Span>
             // `::TYPE` 类型后缀与聚合/窗口 postfix 仍属该操作数，
             // `mod(x,2)::int % 0` 的 % 同样成链（只看紧邻词元会漏改写）。
             if let Some(close) = match_paren(toks, i + 1) {
-                let operand_end = maybe_typecast(toks, close)
+                let operand_end = maybe_typecast(text, toks, close)
                     .map(|t| extend_postfix(text, toks, t))
                     .unwrap_or(close);
                 if is_percent(toks.get(operand_end)) {

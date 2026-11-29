@@ -1,10 +1,12 @@
 //! MOD 零守卫的操作数上下文判定：unsafe（聚合/窗口/子查询）与
 //! 除数字面量分类、聚合后缀粘合。从 mod_zero.rs 拆出（规模限制）。
 
+use std::cmp::Ordering;
+
 use ogsql_parser::token::tokenizer::Tokenizer;
 use ogsql_parser::token::{Token, TokenWithSpan};
 
-use super::super::concat::{match_paren, word};
+use super::super::concat::{match_paren, type_suffix_at, word, TypeSuffix};
 use super::is_lparen;
 
 fn is_keyword(text: &str, tws: &TokenWithSpan, w: &str) -> bool {
@@ -247,8 +249,17 @@ pub(crate) fn literal_class(text: &str) -> LitClass {
                     )
                 });
             if typeish {
-                sig.truncate(p);
-                continue;
+                // V61 八轮复审阻断 1：`数值 :: 类型` 的零性按 **cast 后值**
+                // 判定——`0.4::INTEGER` 四舍五入得 0 → Zero（旧实现剥 cast
+                // 按 0.4 判 NonZero → 内核 % 静默 NULL，参照返回被除数）。
+                // 类型名+参数组须被 `type_suffix_at` 整体消费，否则无法
+                // 证明 → Other（unsafe/spec 分支显式 BIZ-0136）。
+                return match type_suffix_at(text, &toks, sig[p] + 1) {
+                    Some(suffix) if tail.iter().all(|&j| j < suffix.end) => {
+                        cast_literal_class(text, &toks, &sig[..p], &suffix)
+                    }
+                    _ => LitClass::Other,
+                };
             }
         }
         if sig.len() >= 2
@@ -297,5 +308,164 @@ fn classify_tokens(text: &str, sig: &[&TokenWithSpan]) -> LitClass {
         // 一元 +/- 不改变零性：`-0`/`+0` 仍是 0
         [m, n] if matches!(m.token, Token::Minus | Token::Plus) => cls(&n.token),
         _ => LitClass::Other,
+    }
+}
+
+// ── V61 八轮：`数值 :: 类型` 的 cast 后零性 ──
+
+/// 整数族类型名（cast 语义：四舍五入、半数远离零——DuckDB 1.5.5 实测
+/// `0.5::int`→1、`2.5::int`→3、`-0.5::int`→-1，与 openGauss 同口径）。
+const INT_CAST_TYPES: &[&str] = &[
+    "INT", "INTEGER", "INT2", "INT4", "INT8", "SMALLINT", "BIGINT", "TINYINT",
+];
+/// DECIMAL/NUMERIC：按 `(p,s)` 的 s 位小数舍入；裸 `DECIMAL`（无参数）
+/// 两侧口径不一（DuckDB=DECIMAL(18,3)、openGauss=不受限 numeric）→ Other。
+const DECIMAL_CAST_TYPES: &[&str] = &["DECIMAL", "NUMERIC"];
+/// 单精度浮点族：最小正规数 ~1.18e-38，保守界取 1e-37。
+const REAL_CAST_TYPES: &[&str] = &["FLOAT", "REAL", "FLOAT4"];
+/// 双精度浮点族：最小正规数 ~2.2e-308，保守界取 1e-300。
+const DOUBLE_CAST_TYPES: &[&str] = &["DOUBLE", "DOUBLE PRECISION", "FLOAT8"];
+
+/// `base_sig :: suffix` 的零性分类：基底须为数值字面量（可带一元
+/// 符号/整体括号）或 NULL；类型按族判定 cast 后值，无法证明 → Other。
+fn cast_literal_class(
+    text: &str,
+    toks: &[TokenWithSpan],
+    base_sig: &[usize],
+    suffix: &TypeSuffix,
+) -> LitClass {
+    let base = strip_parens(toks, base_sig);
+    if is_null_literal(text, toks, base) {
+        return LitClass::Null; // NULL::type 恒为 NULL
+    }
+    let Some((mantissa, exp10)) = numeric_literal_parts(toks, base) else {
+        return LitClass::Other;
+    };
+    let name = suffix.name.as_str();
+    if INT_CAST_TYPES.contains(&name) {
+        return round_zero_class(&mantissa, exp10, 0);
+    }
+    if DECIMAL_CAST_TYPES.contains(&name) {
+        return match suffix.scale {
+            Some(s) => round_zero_class(&mantissa, exp10, s),
+            None => LitClass::Other,
+        };
+    }
+    if REAL_CAST_TYPES.contains(&name) || DOUBLE_CAST_TYPES.contains(&name) {
+        return float_cast_class(&mantissa, exp10, DOUBLE_CAST_TYPES.contains(&name));
+    }
+    LitClass::Other
+}
+
+/// 剥掉 sig 首尾整体包裹的冗余括号（`(0.4)` → `0.4`）。
+fn strip_parens<'a>(toks: &[TokenWithSpan], mut sig: &'a [usize]) -> &'a [usize] {
+    while sig.len() >= 2
+        && matches!(toks[sig[0]].token, Token::LParen)
+        && matches!(toks[sig[sig.len() - 1]].token, Token::RParen)
+        && match_paren(toks, sig[0]) == Some(sig[sig.len() - 1] + 1)
+    {
+        sig = &sig[1..sig.len() - 1];
+    }
+    sig
+}
+
+/// 基底是否 NULL 字面量（`NULL`/`null`，Keyword 或 Ident 形态）。
+fn is_null_literal(text: &str, toks: &[TokenWithSpan], sig: &[usize]) -> bool {
+    matches!(sig, [j] if {
+        let t = &toks[*j];
+        matches!(t.token, Token::Keyword(_) | Token::Ident(_))
+            && text[t.span.start..t.span.end].eq_ignore_ascii_case("null")
+    })
+}
+
+/// 数值字面量 → (尾数数字串 M（无前导零，空串=值恰为 0）, 十进制指数 e)，
+/// 值 = M × 10^e。返回 None = 非数值字面量基底。
+fn numeric_literal_parts(toks: &[TokenWithSpan], sig: &[usize]) -> Option<(String, i64)> {
+    let s = strip_parens(toks, sig);
+    let lit = match s {
+        [j] => *j,
+        [m, j] if matches!(toks[*m].token, Token::Minus | Token::Plus) => *j,
+        _ => return None,
+    };
+    match &toks[lit].token {
+        // Integer(i64)：用值本身（兼容 0x 十六进制等 span 文本形态）
+        Token::Integer(v) => Some((v.unsigned_abs().to_string(), 0)),
+        Token::Float(f) => parse_decimal(f),
+        _ => None,
+    }
+}
+
+/// 十进制浮点字面量文本 → (M, e)：`[-]D*[.D*][eE[-]D+]`。
+/// M 为去前导零的有效数字串（空串 = 值恰为 0）；指数 e 含小数位与
+/// 科学计数综合（值 = M × 10^e）。
+fn parse_decimal(s: &str) -> Option<(String, i64)> {
+    let (mant, exp) = match s.find(['e', 'E']) {
+        Some(k) => (&s[..k], s[k + 1..].parse::<i64>().ok()?),
+        None => (s, 0),
+    };
+    let mant = mant
+        .strip_prefix('-')
+        .or_else(|| mant.strip_prefix('+'))
+        .unwrap_or(mant);
+    let (int_part, frac_part) = match mant.find('.') {
+        Some(k) => (&mant[..k], &mant[k + 1..]),
+        None => (mant, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits: String = int_part.chars().chain(frac_part.chars()).collect();
+    let m = digits.trim_start_matches('0');
+    if m.is_empty() {
+        return Some((String::new(), 0)); // 值恰为 0
+    }
+    Some((m.to_string(), exp - frac_part.len() as i64))
+}
+
+/// `M × 10^e` 与 `coef × 10^t` 的大小比较（M 无前导零、非空）。
+/// t-e 极大时阈值远超任何实际字面量 → 直接判 Less。
+fn cmp_scaled_int(m: &str, e: i64, coef: u8, t: i64) -> Ordering {
+    let d = t.saturating_sub(e);
+    if d < 0 {
+        // coef×10^d < 1 ≤ M → M 更大
+        return Ordering::Greater;
+    }
+    if d > 10_000 {
+        return Ordering::Less;
+    }
+    let threshold = format!("{}{}", coef, "0".repeat(d as usize));
+    m.len()
+        .cmp(&threshold.len())
+        .then_with(|| m.cmp(&threshold))
+}
+
+/// 按 s 位小数"四舍五入、半数远离零"判零：Zero ⟺ |v| < 0.5×10^-s
+/// （恰等于边界时舍入结果非零）。M 空串（值恰为 0）→ Zero。
+fn round_zero_class(mantissa: &str, exp10: i64, scale: i64) -> LitClass {
+    if mantissa.is_empty() {
+        return LitClass::Zero;
+    }
+    match cmp_scaled_int(mantissa, exp10, 5, -scale - 1) {
+        Ordering::Less => LitClass::Zero,
+        _ => LitClass::NonZero,
+    }
+}
+
+/// 浮点族 cast 保值判定：值恰为 0 → Zero；|v| ≥ 类型最小正规数保守界
+/// → NonZero；可能下溢为 0（如 `1e-50::REAL`）→ Other 无法证明。
+fn float_cast_class(mantissa: &str, exp10: i64, is_double: bool) -> LitClass {
+    if mantissa.is_empty() {
+        return LitClass::Zero;
+    }
+    // |v| ≥ 1×10^-37（REAL/FLOAT）或 1×10^-300（DOUBLE）才可证 NonZero
+    let bound_exp = if is_double { -300 } else { -37 };
+    match cmp_scaled_int(mantissa, exp10, 1, bound_exp) {
+        Ordering::Less => LitClass::Other,
+        _ => LitClass::NonZero,
     }
 }

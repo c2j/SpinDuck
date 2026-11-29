@@ -595,3 +595,78 @@ fn should_treat_minus_after_typecast_literal_as_binary() {
         Some(SpinValue::Int(9993))
     );
 }
+
+#[test]
+fn should_return_dividend_when_casted_fractional_divisor_is_zero() {
+    // 八轮复审阻断 1：`COUNT(*) % 0.4::INTEGER`——整数族 cast 四舍五入
+    // 0.4→0，除数实为 0 → MOD 语义返回被除数 COUNT(*)=3（参照 3；
+    // 旧实现 literal_class 剥 cast 按 0.4 判 NonZero → 内核 % → NULL）。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE cfrac(x BIGINT)",
+        "INSERT INTO cfrac VALUES (1),(2),(3)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let sql = "CREATE OR REPLACE FUNCTION f_cf RETURN NUMBER IS \
+         v NUMBER; BEGIN \
+         SELECT COUNT(*) % 0.4::INTEGER INTO v FROM cfrac; RETURN v; END;";
+    eng.register(sql).unwrap();
+    assert_eq!(
+        eng.call("f_cf", &[]).unwrap().return_value,
+        Some(SpinValue::Int(3))
+    );
+}
+
+#[test]
+fn should_fold_casted_fractional_zero_divisor_inside_window_spec() {
+    // 规约内同口径：`x % 0.4::INTEGER` → `x`（除数 cast 后为 0）。
+    // wspec (1,2,3)：ORDER BY x → 累计和 1,3,6（参照；旧实现 NonZero
+    // 保留 → ORDER BY 键全 0 → 6,6,6）。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE wcf(x BIGINT)",
+        "INSERT INTO wcf VALUES (3),(1),(2)",
+        "CREATE TABLE out_wcf(a BIGINT, b BIGINT)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let sql = "CREATE PROCEDURE p_wcf IS BEGIN \
+        FOR r IN SELECT x, SUM(x) OVER (ORDER BY x % 0.4::INTEGER) AS m \
+        FROM wcf ORDER BY x LOOP \
+        INSERT INTO out_wcf VALUES (r.x, r.m); END LOOP; END;";
+    eng.register(sql).unwrap();
+    eng.call("p_wcf", &[]).unwrap();
+    let got = eng
+        .ex
+        .query("SELECT a, b FROM out_wcf ORDER BY a", &BindMap::new())
+        .unwrap()
+        .fetch_many(10);
+    assert_eq!(
+        got,
+        vec![
+            vec![SpinValue::Int(1), SpinValue::Int(1)],
+            vec![SpinValue::Int(2), SpinValue::Int(3)],
+            vec![SpinValue::Int(3), SpinValue::Int(6)],
+        ]
+    );
+}
+
+#[test]
+fn should_chain_multiword_typecast_into_percent_zero() {
+    // 八轮复审阻断 2：`1::DOUBLE PRECISION % 0`——多词类型名整体属
+    // 主元，% 0 返回被除数 = 1（参照 openGauss = 1；旧实现只消费
+    // 一个类型词，PRECISION 留在主元边界外 → % 0 漏改写静默 NULL）。
+    // 外层 ::INTEGER 归一化断言值（DOUBLE PRECISION 结果经 SpinValue
+    // 为 Decimal，取整后钉 Int(1)）。
+    let mut eng = engine();
+    let sql = "CREATE OR REPLACE FUNCTION f_mw RETURN NUMBER IS \
+         v NUMBER; BEGIN \
+         SELECT (1::DOUBLE PRECISION % 0)::INTEGER INTO v FROM sys_dummy; \
+         RETURN v; END;";
+    eng.register(sql).unwrap();
+    assert_eq!(
+        eng.call("f_mw", &[]).unwrap().return_value,
+        Some(SpinValue::Int(1))
+    );
+}

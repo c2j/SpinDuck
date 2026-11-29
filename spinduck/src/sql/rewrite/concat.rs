@@ -125,7 +125,7 @@ pub(super) fn primary_end(text: &str, toks: &[TokenWithSpan], i: usize) -> Optio
         Token::Keyword(_) => keyword_primary(text, toks, i)?,
         _ => return None,
     };
-    maybe_typecast(toks, j)
+    maybe_typecast(text, toks, j)
 }
 
 /// `a.b.c` 限定名；紧跟 `(` 时为函数调用（含 `f(x)` 的括号配对）。
@@ -251,19 +251,100 @@ const KEYWORD_NON_CALL: &[&str] = &[
     "INTERVAL",
 ];
 
-/// `::type` 后缀（如 `x::varchar`、`x::decimal(18,2)`）并入主元。
-pub(super) fn maybe_typecast(toks: &[TokenWithSpan], mut j: usize) -> Option<usize> {
-    while matches!(toks.get(j).map(|t| &t.token), Some(Token::Typecast)) {
-        j += 1;
+/// 多词类型名的续词判定：只在 (前词, 候选词) 命中已知组合时消费——
+/// `DOUBLE PRECISION`/`CHARACTER VARYING`/`NATIONAL CHARACTER
+/// [VARYING]`/`TIMESTAMP|TIME [WITH|WITHOUT] TIME [ZONE]`。
+/// `a::int FROM`/`a::int alias` 的后续词元不在表内，不误吞
+/// （V61 八轮复审阻断 2：`1::DOUBLE PRECISION % 0` 的 PRECISION 曾留在
+/// 主元边界外 → 外层 `% 0` 漏改写静默 NULL）。
+fn type_word_continues(prev: &str, cand: &str) -> bool {
+    matches!(
+        (prev, cand),
+        ("DOUBLE", "PRECISION")
+            | ("CHARACTER", "VARYING")
+            | ("CHAR", "VARYING")
+            | ("NATIONAL", "CHARACTER")
+            | ("TIMESTAMP", "WITH" | "WITHOUT")
+            | ("TIME", "WITH" | "WITHOUT" | "ZONE")
+            | ("WITH", "TIME")
+            | ("WITHOUT", "TIME")
+    )
+}
+
+/// `::` 类型后缀的解析结果：结束下标 + 归一化类型名 + 可选精度标度。
+pub(super) struct TypeSuffix {
+    /// 类型名（含参数组）后的第一个词元下标
+    pub end: usize,
+    /// 归一化大写类型名（多词以空格连接，如 `DOUBLE PRECISION`）
+    pub name: String,
+    /// `(p[,s])` 参数的标度分量：`DECIMAL(10,2)` → Some(2)、
+    /// `DECIMAL(10)` → Some(0)；无参数或参数非常量整数 → None
+    pub scale: Option<i64>,
+}
+
+/// `j`（`::` 之后）起的类型名：`name[(p[,s])]`——首词必须是名字
+/// 词元，续词按 `type_word_continues` 已知组合，参数组为括号配对。
+/// 返回 None = 不是合法类型名（调用方按原文边界处理）。
+pub(super) fn type_suffix_at(
+    text: &str,
+    toks: &[TokenWithSpan],
+    mut j: usize,
+) -> Option<TypeSuffix> {
+    let mut words = Vec::new();
+    let mut scale = None;
+    match toks.get(j).map(|t| &t.token) {
+        Some(Token::Ident(_) | Token::QuotedIdent(_) | Token::Keyword(_)) => {
+            words.push(word(text, &toks[j]));
+            j += 1;
+        }
+        _ => return None,
+    }
+    loop {
         match toks.get(j).map(|t| &t.token) {
-            Some(Token::Ident(_)) | Some(Token::QuotedIdent(_)) | Some(Token::Keyword(_)) => {
-                j += 1;
+            Some(Token::LParen) => {
+                let close = match_paren(toks, j)?;
+                scale = type_params_scale(toks, j, close);
+                j = close;
             }
-            _ => return None,
+            Some(Token::Ident(_) | Token::QuotedIdent(_) | Token::Keyword(_)) => {
+                let w = word(text, &toks[j]);
+                if type_word_continues(words.last().map(String::as_str).unwrap_or(""), &w) {
+                    words.push(w);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
         }
-        if matches!(toks.get(j).map(|t| &t.token), Some(Token::LParen)) {
-            j = match_paren(toks, j)?;
-        }
+    }
+    Some(TypeSuffix {
+        end: j,
+        name: words.join(" "),
+        scale,
+    })
+}
+
+/// `(p[,s])` 参数组的标度分量：只接受纯整数字面量参数
+/// （`decimal(10,2)` → Some(2)、`decimal(10)` → Some(0)）；
+/// 其余形态（空/浮点/表达式/注释混入除外）→ None。
+fn type_params_scale(toks: &[TokenWithSpan], open: usize, close: usize) -> Option<i64> {
+    let inner: Vec<&Token> = (open + 1..close.saturating_sub(1))
+        .map(|k| &toks[k].token)
+        .filter(|t| !matches!(t, Token::Comment(_) | Token::Hint(_)))
+        .collect();
+    match inner.as_slice() {
+        [Token::Integer(_)] => Some(0),
+        [Token::Integer(_), Token::Comma, Token::Integer(s)] => Some(*s),
+        _ => None,
+    }
+}
+
+/// `::type` 后缀（如 `x::varchar`、`x::decimal(18,2)`、`x::double precision`）
+/// 并入主元；多词类型名整体消费（见 `type_suffix_at`）。
+pub(super) fn maybe_typecast(text: &str, toks: &[TokenWithSpan], mut j: usize) -> Option<usize> {
+    while matches!(toks.get(j).map(|t| &t.token), Some(Token::Typecast)) {
+        j = type_suffix_at(text, toks, j + 1)?.end;
     }
     Some(j)
 }
