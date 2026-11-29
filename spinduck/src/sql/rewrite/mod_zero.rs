@@ -32,7 +32,9 @@ use super::concat::{can_end_operand, match_paren, maybe_typecast, primary_end, s
 mod operand;
 
 use operand::extend_postfix;
-pub(crate) use operand::{literal_class, operand_unsafe, typemod_legal_in_text, LitClass};
+pub(crate) use operand::{
+    literal_class, operand_unsafe, typemod_legal_in_text, typemod_legal_in_tokens, LitClass,
+};
 
 /// 文本内 `%` 中缀与 `mod(a, b)` 调用 → 零模守卫形态；无法识别操作数形态时保持原文。
 ///

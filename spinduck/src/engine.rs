@@ -183,6 +183,10 @@ impl Engine {
         // 有损解析（语句整体丢弃、AST 无痕迹），只能在词元层显式拒绝
         // （守护：tests/guard/guard_pl_mod_reject.rs；机制见 gate/dialect.rs）。
         crate::gate::dialect::reject_infix_mod(&tokens)?;
+        // 十三轮复审：非法 typemod（多词类型+参数组、重复参数组）在
+        // PL sql_text/formatter 有损重建后证据丢失，改写层不可达——
+        // 与中缀 MOD 同点在注册入口词元层显式拒绝（BIZ-0136）。
+        crate::gate::dialect::reject_illegal_typemod(sql_text, &tokens)?;
         let stmts = ogsql_parser::parser::Parser::new(tokens).parse();
         // Gate 2A 顶层 DDL 拦截（设计 V4 §4.4）：方言/内核不支持的 DDL 在
         // 例程登记前显式拒绝，避免随非例程语句被静默放过。

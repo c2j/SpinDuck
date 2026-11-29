@@ -39,6 +39,36 @@ pub(crate) fn reject_infix_mod(tokens: &[TokenWithSpan]) -> Result<(), EngineErr
     Ok(())
 }
 
+/// 非法 typemod 显式拒绝（BIZ-0136，十三轮复审）：`::type(p…)` 中
+/// openGauss 语法即拒的形态——不收参数组的类型族带参（`::BIGINT(10)`、
+/// `::DOUBLE PRECISION(10)` 多词名+参数组）、重复参数组毒化
+/// （`::DECIMAL(3,1)(3,1)`）、越界参数（`::DECIMAL(0,0)`）。
+///
+/// 拒绝点同在词元层：PL `PlStatement::sql_text` 与 SELECT INTO 的
+/// formatter 重建都是有损的——`::DOUBLE PRECISION(10)` 参数组、
+/// `T(p)(q)` 第二组在进入 IR 前就被上游丢弃，改写层
+/// `operand_of`/`literal_class` 的 typemod 总检不可达（实测注册成功、
+/// 调用静默 NULL）。参数组证据只在注册入口的原始词元流里完整。
+///
+/// 作用域与 mod_zero 改写门一致：仅当词元流含 `%` 或裸 `mod`
+/// （mod_zero 候选文本）才扫描——非 MOD 上下文的 typemod 形态维持
+/// 既有口径（交内核/formatter 既有路径），不在本规则扩张拒绝面。
+pub(crate) fn reject_illegal_typemod(
+    text: &str,
+    tokens: &[TokenWithSpan],
+) -> Result<(), EngineError> {
+    let has_mod_candidate = tokens
+        .iter()
+        .any(|t| matches!(t.token, Token::Percent) || is_bare_mod(&t.token));
+    if !has_mod_candidate || crate::sql::rewrite::typemod_legal_in_tokens(text, tokens) {
+        return Ok(());
+    }
+    Err(EngineError::business(
+        136,
+        "illegal type modifier in cast (openGauss syntax error)",
+    ))
+}
+
 /// 裸 `MOD`：未加引号、大小写不敏感。
 fn is_bare_mod(t: &Token) -> bool {
     matches!(t, Token::Ident(s) if s.eq_ignore_ascii_case("MOD"))
@@ -409,5 +439,54 @@ mod tests {
     fn should_not_flag_quoted_mod_identifier() {
         // `"MOD" 3`：带引号标识符不是裸 MOD
         assert!(scan(vec![Token::QuotedIdent("MOD".into()), Token::Integer(3),]).is_ok());
+    }
+
+    // ── reject_illegal_typemod（十三轮复审：注册入口词元层 typemod 总检）──
+
+    fn scan_sql(sql: &str) -> Result<(), EngineError> {
+        let toks = ogsql_parser::token::tokenizer::Tokenizer::new(sql)
+            .tokenize()
+            .unwrap();
+        reject_illegal_typemod(sql, &toks)
+    }
+
+    #[test]
+    fn should_reject_multiword_type_with_params_at_register_gate() {
+        // `::DOUBLE PRECISION(10)`：多词类型名+参数组——不收 typemod 的
+        // 类型族带参，openGauss 语法错误（BIZ-0136）。
+        let r = scan_sql("SELECT 7 % 1::DOUBLE PRECISION(10) FROM t");
+        assert_eq!(r.unwrap_err().code.0, "BIZ-0136");
+    }
+
+    #[test]
+    fn should_reject_duplicate_param_group_at_register_gate() {
+        // `::DECIMAL(3,1)(3,1)`：重复参数组毒化为空 vec——unsafe 分支
+        // （聚合操作数）同样 BIZ-0136。
+        let r = scan_sql("SELECT COUNT(*) % 0.4::DECIMAL(3, 1)(3, 1) FROM t");
+        assert_eq!(r.unwrap_err().code.0, "BIZ-0136");
+        let r = scan_sql("SELECT mod(x, 0.4::DECIMAL(3,1)(3,1)) FROM t");
+        assert_eq!(r.unwrap_err().code.0, "BIZ-0136");
+    }
+
+    #[test]
+    fn should_reject_param_group_on_non_typmod_family_at_register_gate() {
+        // `::BIGINT(10)`：整数族不收参数组。
+        assert_eq!(
+            scan_sql("SELECT 7 % 1::BIGINT(10) FROM t")
+                .unwrap_err()
+                .code
+                .0,
+            "BIZ-0136"
+        );
+    }
+
+    #[test]
+    fn should_exempt_legal_typemod_and_mod_free_casts_at_register_gate() {
+        // 合法 typemod 与无参数组多词类型放行；无 `%`/`mod` 的文本不扫描
+        // （非法 typemod 但非 MOD 上下文维持既有口径）。
+        assert!(scan_sql("SELECT 9 % 0.04::DECIMAL(3, 1) FROM t").is_ok());
+        assert!(scan_sql("SELECT 1::DOUBLE PRECISION % 0 FROM t").is_ok());
+        assert!(scan_sql("SELECT 1::BIGINT(10) FROM t").is_ok());
+        assert!(scan_sql("SELECT a::VARCHAR(10), b::TIMESTAMP(3) FROM t").is_ok());
     }
 }

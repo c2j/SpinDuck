@@ -835,3 +835,36 @@ fn should_fold_legal_decimal_typemod_zero_divisor_like_gaussdb() {
         ]
     );
 }
+
+#[test]
+fn should_reject_double_precision_typemod_in_select_into_channel() {
+    // 十三轮复审①：`::DOUBLE PRECISION(10)`——多词类型+参数组组合。
+    // SELECT INTO 通道经 formatter 有损重建（参数组在上游即被丢弃），
+    // 改写层 operand_of 不可达 → 原文侧 typemod 总检 → BIZ-0136
+    // （openGauss：语法错误；此前实测注册成功、调用静默 NULL）。
+    let mut eng = engine();
+    let sql = "CREATE OR REPLACE FUNCTION f_r13dp RETURN NUMBER IS \
+              v NUMBER; BEGIN SELECT 7 % 1::DOUBLE PRECISION(10) INTO v \
+              FROM sys_dummy; RETURN v; END;";
+    let error = eng.register(sql).unwrap_err();
+    assert_eq!(error.code.0, "BIZ-0136", "{}", error.message);
+}
+
+#[test]
+fn should_reject_duplicate_type_params_in_select_into_channel() {
+    // 十三轮复审②：`::DECIMAL(3,1)(3,1)` 重复参数组——毒化空 vec 须在
+    // unsafe 分支（COUNT(*) 聚合操作数）同样生效。SELECT INTO 通道
+    // formatter 丢弃第二组 → 原文侧总检 → BIZ-0136。
+    let mut eng = engine();
+    eng.ex
+        .execute("CREATE TABLE cdup(x BIGINT)", &BindMap::new())
+        .unwrap();
+    eng.ex
+        .execute("INSERT INTO cdup VALUES (1),(2),(3)", &BindMap::new())
+        .unwrap();
+    let sql = "CREATE OR REPLACE FUNCTION f_r13dup RETURN NUMBER IS \
+              v NUMBER; BEGIN SELECT COUNT(*) % 0.4::DECIMAL(3, 1)(3, 1) \
+              INTO v FROM cdup; RETURN v; END;";
+    let error = eng.register(sql).unwrap_err();
+    assert_eq!(error.code.0, "BIZ-0136", "{}", error.message);
+}

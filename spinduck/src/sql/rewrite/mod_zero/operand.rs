@@ -424,9 +424,16 @@ pub(crate) fn typemod_legal_in_text(text: &str) -> bool {
     let Ok(toks) = Tokenizer::new(text).tokenize() else {
         return true; // 词法失败交内核
     };
+    typemod_legal_in_tokens(text, &toks)
+}
+
+/// `typemod_legal_in_text` 的词元版：供词元层 gate（dialect.rs）对
+/// 注册入口的原始词元流直接复用——PL `sql_text`/formatter 均有损，
+/// 参数组证据只在注册入口词元里完整（十三轮复审）。
+pub(crate) fn typemod_legal_in_tokens(text: &str, toks: &[TokenWithSpan]) -> bool {
     toks.iter().enumerate().all(|(i, tws)| {
         !matches!(tws.token, Token::Typecast)
-            || match type_suffix_at(text, &toks, i + 1) {
+            || match type_suffix_at(text, toks, i + 1) {
                 Some(s) => typemod_legal(&s.name, s.params.as_deref()),
                 None => true,
             }
