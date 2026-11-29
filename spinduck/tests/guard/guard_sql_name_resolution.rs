@@ -491,3 +491,34 @@ fn should_keep_forward_cte_reference_and_bind_inner_variable() {
         "b 引用先前 CTE a 的表名保持；体内 s 按 PL 变量绑定"
     );
 }
+
+/// 八轮阻断（UNION 外层 LIMIT 的 PL 标量）：`… UNION ALL SELECT 2
+/// FROM sys_dummy s LIMIT s`——末位分支查询项在外层 LIMIT/OFFSET/
+/// FETCH 处结束，其别名 s 不再可见，LIMIT 的 s 按 PL 变量绑定
+/// （参照 result={1,2}；旧实现末位项不结束 → s 被别名抑制未替换
+/// → KERNEL-0010 column s not found）。ORDER BY 不在此列——集合
+/// 查询的 ORDER BY 仍处查询项内，别名保持可见。
+#[test]
+fn should_bind_pl_scalar_in_union_outer_limit() {
+    let ddl = [
+        "CREATE TABLE supplier(s_suppkey INTEGER)",
+        "CREATE TABLE result_lim(v INTEGER)",
+        "INSERT INTO supplier VALUES (1)",
+    ];
+    let sql = "CREATE OR REPLACE PROCEDURE prc_lim(s IN NUMBER) IS \
+        BEGIN \
+        DELETE FROM result_lim; COMMIT; \
+        INSERT INTO result_lim(v) \
+          SELECT s.s_suppkey FROM supplier s \
+          UNION ALL SELECT 2 FROM sys_dummy s \
+          LIMIT s; \
+        COMMIT; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    eng.call("prc_lim", &[SpinValue::Int(9)]).unwrap();
+    assert_eq!(
+        rows_text(&eng, "SELECT v FROM result_lim ORDER BY v"),
+        vec!["1", "2"],
+        "外层 LIMIT 的 s 按 PL 变量绑定（LIMIT 9 不截断两行）"
+    );
+}

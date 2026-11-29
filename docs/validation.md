@@ -6024,8 +6024,12 @@ G.margin.fn / PR.hoist 的守护版）。
     记录可见范围——`QueryScope`（`tokens/scope.rs`）维护活动查询项
     qid 栈：SELECT/WITH 开项、`UNION`/`MINUS`/`INTERSECT`/`EXCEPT` 置
     兄弟待决（下一个 SELECT/WITH 弹旧项压新项=兄弟块互不可见）、
-    `(` 帧按 `qdepth` 截断回卷；可见性不变式 = **定义查询项 + 嵌套
-    祖先项**可见。内层/兄弟/文本后继块定义的别名**不泄漏**：
+    `LIMIT`/`OFFSET`/`FETCH` 终止子句结束最内层查询项（栈条目
+    `ended` 标记、保留占位——`LIMIT 1 OFFSET 2` 连写不重复结束
+    父项；ORDER BY 不在此列，集合查询的 ORDER BY 仍处查询项内
+    别名须可见）、`(` 帧按 `qdepth` 截断回卷；可见性不变式 =
+    **定义查询项 + 嵌套祖先项**可见（ended 项除外）。内层/兄弟/
+    文本后继块定义的别名**不泄漏**：
     - 六轮阻断 2：`(SELECT COUNT(*) FROM supplier s)` 的 s 曾整句
       抑制外层同名 PL 变量 → 外层 `s` 未替换、运行期 KERNEL-0010
       （参照返回 9）；
@@ -6036,6 +6040,11 @@ G.margin.fn / PR.hoist 的守护版）。
       supplier2 s` 的 CTE 体是 WITH 帧子块而非主查询块子块——主查询
       FROM 别名（文本上在 CTE 之后）对 CTE 体不可见，体内 s 按 PL
       变量替换（参照 x=9,n=2）；
+    - 八轮阻断：`… UNION ALL SELECT 2 FROM sys_dummy s LIMIT s` 的
+      末位分支查询项在外层 LIMIT/OFFSET/FETCH 处结束——其别名 s
+      不再可见，LIMIT 的 s 按 PL 变量绑定（参照 result={1,2}；
+      修复前末位项不结束 → s 被别名抑制未替换 → KERNEL-0010
+      column s not found）；
     相关子查询引用祖先别名保持（`should_keep_ancestor_alias_visible_
     inside_subquery`）。表名**不登记**——裸表名在表达式里是整行
     结构体（C0 守护实测）。
@@ -6074,7 +6083,7 @@ G.margin.fn / PR.hoist 的守护版）。
 
 ### 守护与探针证据
 
-- `tests/guard/guard_sql_name_resolution.rs`（16 例）：G.late（别名遮蔽）/
+- `tests/guard/guard_sql_name_resolution.rs`（17 例）：G.late（别名遮蔽）/
   C0（参数名=表名）/ D0（列别名=变量）/ X2（INSERT 列清单）/ D1 /
   G.margin.fn+PR.hoist（DATE 键集翻页）/ SUBSTRING FROM /
   IS NOT DISTINCT FROM / CAST…AS Keyword 回归 /
@@ -6082,7 +6091,8 @@ G.margin.fn / PR.hoist 的守护版）。
   内层子查询别名不泄漏外层（六轮阻断 2）/ 相关子查询祖先别名可见 /
   UNION 兄弟分支别名互不抑制（七轮阻断 1，参照 1,9）/
   CTE 体不被主查询别名抑制（七轮阻断 2，参照 x=9,n=2）/
-  派生表内层别名不外泄（七轮口径守护）/ 正向 CTE 引用早期 CTE 名保持。
+  派生表内层别名不外泄（七轮口径守护）/ 正向 CTE 引用早期 CTE 名保持 /
+  UNION 外层 LIMIT 的 PL 标量绑定（八轮阻断，参照 result={1,2}）。
 - 探针复跑（`run_probes.sh`）：`converted_ba=6` 不回退；
   C0.fn/D0.fn/X2/G.service(.fn)/G.ship/G.global(.fn) KERNEL-0011→ok；
   **G.late/G.margin.fn/PR.hoist ERR→OK**；off_err 16→10（余下均为预期
@@ -6220,3 +6230,38 @@ fold 与 ast.rs MOD 分支同口径分流：
   操作数）+ `guard_pl_mod_reject.rs` e2e 3（`mod(x,2) % 0` → 1,0,1；
   规约 `ORDER BY mod(x,2) % 0` → 6,2,6；`coalesce(x,0) % 0` → 被除数）；
   操作数形态矩阵（Zero/NonZero/Null/变量除数 × 普通/规约）逐格钉住。
+
+### 七轮复审阻断：typecast 后缀参与主元边界（修复 `0be5315`）
+
+- **阻断 1（mod() 链边界）**：`mod_call_span` 命中 `mod()` 后只用
+  `match_paren` 后**紧邻**词元判断 `%`——`mod(x, 2)::INTEGER % 0`
+  的 `::TYPE` 类型后缀插在中间即不触发，外层 `% 0` 漏改写走内核
+  NULL（参照 openGauss A=1）。修复：% 判定改用**完整主元边界**
+  ——`maybe_typecast`（`::TYPE[(…)]` 后缀，可连写）+
+  `extend_postfix`（OVER/FILTER/WITHIN GROUP），普通表达式与 spec
+  规约口径同适用。
+- **阻断 2（一元/二元 +/- 误判）**：`is_binary_plus_or_minus` 的
+  "操作数结尾"手工枚举（Ident/QuotedIdent/Integer/Float/RParen）
+  缺 typecast 类型词——`'10000'::INTEGER - (x * 7) % 1000` 的
+  INTEGER 是 Keyword，二元 `-` 被误判一元、`primary_end` 从 `-`
+  起吞成 `%` 左操作数 → 产物 `'10000'::INTEGER (SELECT …)` 缺
+  运算符 KERNEL-0010（参照 9993）。修复：结尾判定改用
+  `can_end_operand`（`concat.rs`，与 `primary_end` 结尾词元同口径，
+  放弃手工枚举）——非 Keyword 词元按可结束表达式集合判定
+  （字面量/参数/标识符/右括号等，运算符/分隔符/左括号不能）；
+  Keyword 按词判定：子句/构造关键字（`KEYWORD_NON_CALL` 同族）
+  不结尾，typecast 类型名/NULL/TRUE/FALSE/CASE…END 的 END 可结尾
+  ——`SELECT -7 % 3` 的 SELECT 仍判一元（回归守护钉住）。
+- **`literal_class` typecast 剥离**：除数分类前剥 `::TYPE[(…)]`
+  后缀与整体包裹括号（单循环交替剥）——`0::int`/`2::int`/
+  `(0)::int` 与字面量同零性，Zero/NonZero/Null 分流对 typecast
+  形态照常适用。
+- 操作数形态矩阵**第 4 版**：`::TYPE` 后缀叠加进全部既有格——
+  mod() 闭括号后（`mod(x,2)::int % 0`）、`%` 两侧操作数
+  （`x::int % 0`、`0 % y::int`）、二元 `+/-` 之前
+  （`'10000'::int - x % 1000`）× Zero/NonZero/Null/变量除数 ×
+  普通/spec 规约。
+- 守护：`guard_pl_mod_reject.rs` 30 例（+2 e2e：
+  `mod(1,2)::integer % 0` → Int(1)；`'10000'::integer - 7 % 1000`
+  → Int(9993)）；`mod_zero` 单测 36（typecast 链边界、literal_class
+  typecast 剥离、binary/unary +/- 边界矩阵）。

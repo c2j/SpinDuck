@@ -132,6 +132,15 @@ fn prev_word_is(tokens: &[TokenWithSpan], sql_text: &str, i: usize, word: &str) 
 /// 外层同名 PL 变量 → 外层 `s` 未替换、运行期 KERNEL-0010）。
 pub(super) type AliasScopes = BTreeMap<String, BTreeSet<u64>>;
 
+/// 栈内查询项条目：`ended` = 已被 LIMIT/OFFSET/FETCH 终止——其别名对
+/// 后续词元不可见，但条目保留占位：同一查询的 OFFSET/FETCH 不得再
+/// 重复结束父项（`LIMIT 1 OFFSET 2`、`OFFSET n ROWS FETCH NEXT m
+/// ROWS ONLY` 是合法连写；盲 pop 会把外层查询项弹掉）。
+struct TermEntry {
+    qid: u64,
+    ended: bool,
+}
+
 /// 查询块作用域机：活动查询项（term）qid 栈 + 集合操作兄弟待决。
 ///
 /// 可见性不变式（V60 七轮复审）：别名在**定义查询项 + 嵌套祖先项**
@@ -146,8 +155,8 @@ pub(super) type AliasScopes = BTreeMap<String, BTreeSet<u64>>;
 /// 由内部 SELECT/WITH 各自开项），帧经 `qdepth` 截断回卷。
 #[derive(Default)]
 pub(super) struct QueryScope {
-    /// 活动查询项 qid 栈（栈顶 = 最内层项；别名可见范围 = 栈内全部）
-    stack: Vec<u64>,
+    /// 查询项 qid 栈（栈顶 = 最内层项；别名可见范围 = 未 ended 项）
+    stack: Vec<TermEntry>,
     next_qid: u64,
     /// 集合操作后待决：下一个 SELECT/WITH 开启兄弟块（弹旧项再压新项）
     pending_sibling: bool,
@@ -161,23 +170,32 @@ impl QueryScope {
     /// 当前最内层查询项 qid；无活动项（UPDATE/DELETE 等非 SELECT 语句的
     /// FROM 域）= 0（`AliasScopes` 的 0 作用域恒可见，保持旧口径）。
     pub(super) fn current(&self) -> u64 {
-        self.stack.last().copied().unwrap_or(0)
+        self.stack.last().map(|e| e.qid).unwrap_or(0)
     }
 
     /// 别名作用域集合在当前位置是否可见：0 恒可见；否则 qid 须在当前
-    /// 查询项祖先栈内（相关子查询引用祖先别名保持；内层定义不外泄）。
+    /// 未结束查询项的祖先栈内（相关子查询引用祖先别名保持；内层定义
+    /// 不外泄；已 ended 项的别名对终止子句之后词元不可见）。
     pub(super) fn visible(&self, scopes: &BTreeSet<u64>) -> bool {
-        scopes.iter().any(|&q| q == 0 || self.stack.contains(&q))
+        scopes
+            .iter()
+            .any(|&q| q == 0 || self.stack.iter().any(|e| !e.ended && e.qid == q))
     }
 
     /// 查询级关键字处置（仅查询域调用）：SELECT/WITH 开启新查询项；
     /// UNION/MINUS/INTERSECT/EXCEPT 置兄弟待决；VALUES/TABLE 等无
-    /// SELECT 的分支形态清除待决（防止 pending 漂到无关子查询）。
+    /// SELECT 的分支形态清除待决（防止 pending 漂到无关子查询）；
+    /// LIMIT/OFFSET/FETCH 结束最内层查询项（八轮复审阻断：
+    /// `… UNION ALL SELECT … FROM sys_dummy s LIMIT s` 的末位项
+    /// 别名 s 曾在外层 LIMIT 仍活跃 → PL 变量 s 未替换、
+    /// KERNEL-0010，参照 result={1,2}）。ORDER BY 不在此列——
+    /// 集合查询的 ORDER BY 仍处查询项内，该处别名须保持可见。
     pub(super) fn on_keyword(&mut self, word: &str) {
         match word {
             "SELECT" | "WITH" => self.open_term(),
             "UNION" | "MINUS" | "INTERSECT" | "EXCEPT" => self.pending_sibling = true,
             "VALUES" | "TABLE" => self.pending_sibling = false,
+            "LIMIT" | "OFFSET" | "FETCH" => self.end_term(),
             _ => {}
         }
     }
@@ -190,7 +208,22 @@ impl QueryScope {
             self.pending_sibling = false;
         }
         self.next_qid += 1;
-        self.stack.push(self.next_qid);
+        self.stack.push(TermEntry {
+            qid: self.next_qid,
+            ended: false,
+        });
+    }
+
+    /// 结束最内层查询项：LIMIT/OFFSET/FETCH 是查询的收尾子句，其后
+    /// 词元（外层 LIMIT 的 PL 标量、FETCH 的 INTO 目标等）不再处于
+    /// 任何查询块内——标记栈顶 ended 使末位分支别名对其不可见。
+    /// 条目保留占位（不 pop）：`LIMIT 1 OFFSET 2` 连写时 OFFSET 看到
+    /// 的仍是已结束的本项而非父项；空栈（UPDATE/DELETE 等 FROM 域）
+    /// 为 no-op。
+    fn end_term(&mut self) {
+        if let Some(top) = self.stack.last_mut() {
+            top.ended = true;
+        }
     }
 
     /// 括号帧进入时的栈深（帧记入 ParenFrame.qdepth，`)` 时 truncate 回卷）。
