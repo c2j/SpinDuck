@@ -717,3 +717,68 @@ fn should_reject_aggregate_operand_with_illegal_typemod_divisor() {
         assert_eq!(error.code.0, "BIZ-0136", "{expr} => {}", error.message);
     }
 }
+
+#[test]
+fn should_reject_illegal_typemod_on_safe_percent_operands() {
+    // 十一轮复审①：BIGINT/INT 不收 typemod（openGauss 语法错误）。
+    // 安全操作数不经 literal_class——旧实现原样进绑定形态，DuckDB 对
+    // typemod 不校验 → 静默"注册成功"与参照分歧；operand_of typemod
+    // 总检 → BIZ-0136。SELECT INTO 通道 formatter 保留 `::BIGINT(10)`。
+    let mut eng = engine();
+    for (fname, expr) in [("f_ti1", "1::BIGINT(10)"), ("f_ti2", "1::INT(4)")] {
+        let sql = format!(
+            "CREATE OR REPLACE FUNCTION {fname} RETURN NUMBER IS \
+             v NUMBER; BEGIN SELECT 7 % {expr} INTO v FROM sys_dummy; \
+             RETURN v; END;"
+        );
+        let error = eng.register(&sql).unwrap_err();
+        assert_eq!(error.code.0, "BIZ-0136", "{expr} => {}", error.message);
+    }
+}
+
+#[test]
+fn should_reject_illegal_typemod_in_dynamic_sql_channel() {
+    // 十一轮复审②③：动态 SQL 字符串原文直达 rewrite_sql 全管线。
+    // 分层拒绝口径：
+    // - 语法级非法（`::DOUBLE PRECISION(10)` 参数组、`T(p)(q)` 重复组）
+    //   ogsql 解析失败 → BIZ-0061 显式拒绝（不静默接受）；
+    // - 语法合法但 openGauss 非法（`::BIGINT(10)` 整型族不收 typemod）
+    //   解析通过 → operand_of typemod 总检 → BIZ-0136。
+    // （静态 PL 通道的同款形态被 PL 解析截断 sql_text——上游有损
+    // 解析，登记 validation.md。）
+    let mut eng = engine();
+    eng.ex
+        .execute("CREATE TABLE cdup(x BIGINT)", &BindMap::new())
+        .unwrap();
+    eng.ex
+        .execute("INSERT INTO cdup VALUES (1),(2),(3)", &BindMap::new())
+        .unwrap();
+    eng.ex
+        .execute("CREATE TABLE out_ti(v BIGINT)", &BindMap::new())
+        .unwrap();
+    for (pname, dyn_sql, want) in [
+        (
+            "p_dyn1",
+            "INSERT INTO out_ti SELECT 7 % 1::DOUBLE PRECISION(10) FROM sys_dummy",
+            "BIZ-0061",
+        ),
+        (
+            "p_dyn2",
+            "INSERT INTO out_ti SELECT COUNT(*) % 0.4::DECIMAL(3, 1)(3, 1) FROM cdup",
+            "BIZ-0061",
+        ),
+        (
+            "p_dyn3",
+            "INSERT INTO out_ti SELECT 7 % 1::BIGINT(10) FROM sys_dummy",
+            "BIZ-0136",
+        ),
+    ] {
+        let sql = format!(
+            "CREATE PROCEDURE {pname} IS BEGIN \
+             EXECUTE IMMEDIATE '{dyn_sql}'; END;"
+        );
+        eng.register(&sql).unwrap();
+        let error = eng.call(pname, &[]).unwrap_err();
+        assert_eq!(error.code.0, want, "{dyn_sql} => {}", error.message);
+    }
+}

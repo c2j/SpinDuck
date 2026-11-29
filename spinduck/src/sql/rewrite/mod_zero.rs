@@ -32,7 +32,7 @@ use super::concat::{can_end_operand, match_paren, maybe_typecast, primary_end, s
 mod operand;
 
 use operand::extend_postfix;
-pub(crate) use operand::{literal_class, operand_unsafe, LitClass};
+pub(crate) use operand::{literal_class, operand_unsafe, typemod_legal_in_text, LitClass};
 
 /// 文本内 `%` 中缀与 `mod(a, b)` 调用 → 零模守卫形态；无法识别操作数形态时保持原文。
 ///
@@ -223,6 +223,16 @@ fn operand_of(
     spec: bool,
 ) -> Result<Operand, EngineError> {
     let orig = slice(text, toks, from, to);
+    // 十一轮复审：非法 typemod（不收参数组的类型带参、重复参数组、
+    // 越界参数）在任何分流前显式拒绝——安全路径会把操作数原样嵌进
+    // 绑定形态，DuckDB 对多数 typemod 不校验 → 与 openGauss 语法错误
+    // 静默分歧。
+    if !typemod_legal_in_text(&orig) {
+        return Err(EngineError::business(
+            136,
+            "MOD zero-guard: illegal type modifier in operand",
+        ));
+    }
     let unsafe_ctx = operand_unsafe(&orig);
     Ok(Operand {
         text: rewrite_mod_zero_mode(orig.trim(), spec)?,

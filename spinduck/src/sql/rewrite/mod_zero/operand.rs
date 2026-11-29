@@ -371,22 +371,66 @@ fn cast_literal_class(
     LitClass::Other
 }
 
-/// typemod 合法性（openGauss 口径，九轮复审）：DECIMAL/NUMERIC 收
-/// `(p)`/`(p,s)`——1≤p≤1000、0≤s≤p；FLOAT 收单参 p∈1..=53；其余类型
-/// 一律不收参数组（出现即非法）。params=None（无参数组）恒合法——
-/// 各族默认形态由族表自身口径兜底。
+/// typemod 合法性（openGauss 口径，九轮复审；十一轮复审补全族表）：
+/// - DECIMAL/NUMERIC/DEC 收 `(p)`/`(p,s)`——1≤p≤1000、0≤s≤p；
+/// - FLOAT 收单参 p∈1..=53（p>24 为双精度语义）；
+/// - 字符族（VARCHAR/CHARACTER VARYING/CHARACTER/CHAR/BPCHAR 及
+///   NATIONAL/NCHAR 变体）收 `(n)`，n≥1；
+/// - 时间族（TIME/TIMESTAMP [WITH|WITHOUT] TIME ZONE 及 TIMETZ/
+///   TIMESTAMPTZ 简写）收 `(p)`，0≤p≤6；
+/// - BIT/VARBIT 收 `(n)`，n≥1；
+/// - 其余类型族（整数族、DOUBLE PRECISION、REAL/FLOAT4/FLOAT8、
+///   TEXT、DATE、BOOLEAN、UUID、JSON、INTERVAL 等）一律不收参数组
+///   ——出现即非法。params=None（无参数组）恒合法；Some(空 vec)
+///   （空组/非整数参数/重复参数组毒化）对所有族均非法。
 fn typemod_legal(name: &str, params: Option<&[i64]>) -> bool {
     let Some(p) = params else {
         return true;
     };
-    if DECIMAL_CAST_TYPES.contains(&name) {
-        return match p {
+    match name.trim_matches('"') {
+        "DECIMAL" | "NUMERIC" | "DEC" => match p {
             [prec] => (1..=1000).contains(prec),
             [prec, s] => (1..=1000).contains(prec) && (0..=*prec).contains(s),
             _ => false,
-        };
+        },
+        "FLOAT" => matches!(p, [prec] if (1..=53).contains(prec)),
+        "VARCHAR"
+        | "CHARACTER VARYING"
+        | "CHAR VARYING"
+        | "NCHAR VARYING"
+        | "NATIONAL CHARACTER VARYING" => matches!(p, [n] if *n >= 1),
+        "CHARACTER" | "CHAR" | "BPCHAR" | "NCHAR" | "NATIONAL CHARACTER" => {
+            matches!(p, [n] if *n >= 1)
+        }
+        "TIME"
+        | "TIMETZ"
+        | "TIME WITH TIME ZONE"
+        | "TIME WITHOUT TIME ZONE"
+        | "TIMESTAMP"
+        | "TIMESTAMPTZ"
+        | "TIMESTAMP WITH TIME ZONE"
+        | "TIMESTAMP WITHOUT TIME ZONE" => matches!(p, [prec] if (0..=6).contains(prec)),
+        "BIT" | "BIT VARYING" | "VARBIT" => matches!(p, [n] if *n >= 1),
+        _ => false,
     }
-    name == "FLOAT" && matches!(p, [prec] if (1..=53).contains(prec))
+}
+
+/// 操作数文本内全部 `::type[(…)]` 后缀的 typemod 合法性总检
+/// （十一轮复审）：安全路径不经 `literal_class`，非法参数组会原样进
+/// 绑定形态——DuckDB 对多数 typemod 不校验直接静默接受，与 openGauss
+/// 语法错误分歧。返回 false = 存在非法类型后缀（调用方 BIZ-0136）。
+/// `::` 后无法解析为类型名的形态不判（交内核报错）。
+pub(crate) fn typemod_legal_in_text(text: &str) -> bool {
+    let Ok(toks) = Tokenizer::new(text).tokenize() else {
+        return true; // 词法失败交内核
+    };
+    toks.iter().enumerate().all(|(i, tws)| {
+        !matches!(tws.token, Token::Typecast)
+            || match type_suffix_at(text, &toks, i + 1) {
+                Some(s) => typemod_legal(&s.name, s.params.as_deref()),
+                None => true,
+            }
+    })
 }
 
 /// 剥掉 sig 首尾整体包裹的冗余括号（`(0.4)` → `0.4`）。
