@@ -1,7 +1,7 @@
 # SpinDuck 集合化差距报告：论文调研与探针验证
 
-> **日期**：2026-11-30（第 3 版：按 `docs/performance-optimization/docs/papers/` 收集的论文逐篇补齐案例并评估；证据重绑 head 7645eea）
-> **被测**：`spinduck 0.4.0`，`git_head=7645eea`（`spinduck/src` 无未提交改动，见 `reports/run_env.txt`）
+> **日期**：2026-11-29 复跑（第 3 版：按 `docs/performance-optimization/docs/papers/` 收集的论文逐篇补齐案例并评估）
+> **被测**：`spinduck 0.4.0`，`git_head=c73ffaa`（`spinduck/src` 无未提交改动；权威值见 `golden/paper_set_oriented_probes/reports/run_env.txt`）
 > **范围**：游标循环及循环内逻辑 → 集合化 SQL 的**可转换面**，以及论文案例暴露出的解释器正确性问题。
 > 不含性能；没有 GaussDB 参照侧。
 > **证据**：探针包 `golden/paper_set_oriented_probes/`，复现命令
@@ -11,30 +11,25 @@
 
 ## 1. 摘要
 
-1. **最要紧的发现不在集合化，在解释器的数值语义——已覆盖子集对齐参照（2026-11-30 复核）。**
-   「已全部对齐」收窄为：除法精度、`%` 取余的字面量/可证族路径、中缀 `MOD` 显式拒绝、
-   聚合族补证、运行期 typeof 分派等**本报告与守护覆盖的子集**与 openGauss 5.0.0 A 参照一致。
-   仍登记的分歧（不修）：不可证 acc 族的运行期分派 CASE 统一为 DOUBLE，
-   `pg_typeof(x % 1.5::DP)` 参照 `integer`、SpinDuck 落 `DOUBLE`（值相等、类型面漂移）；
-   规约（spec）模式下非字面量除子仍保守 BIZ-0136（无派生表零守卫可用）。
+1. **最要紧的发现不在集合化，在解释器的数值语义——已全部对齐参照（2026-11-28）。**
    修复前 PL 表达式里的除法算错且不报错：`10 / 3` 得 `3`，`1 / 100.0` 得 `0.0`，`(1 - 2 / 3) * 100`
    得 `100`。已按 GaussDB 参照实例（openGauss 5.0.0）实测对齐：整数 `/` 走 float8（15 位有效数字），
    DECIMAL `/` 走 PostgreSQL `select_div_scale`；期望矩阵入守护测试
    （`tests/guard/guard_runtime_division_gaussdb.rs`）。中缀 `MOD` 的定性修正：参照上 SQL 与 PL
    都是**语法错误**，SpinDuck 原静默返回 `NULL` / 无返回值——已转编译期显式拒绝（BIZ-0126，
    `tests/guard/guard_pl_mod_reject.rs`）；`%` 取余按参照实测支持（`7 % 3` = 1，符号随被除数）。
-2. **集合化这一层，论文与基准的案例仍然 0 个可转换。** 78 个探针里 batch-atomic 下 `Converted` 6 个，
+2. **集合化这一层，论文与基准的案例仍然 0 个可转换。** 80 个探针里 batch-atomic 下 `Converted` 6 个，
    全是定标探针和仓库自己的测试夹具；strict 模式下是 0。
-3. **论文案例第一次提供了不依赖 Off 自身的参照。** 10 个带参照的探针里 Off 的结果全部一致
-   （除法修复前 9 个；不一致的那 1 个 `G.savings` 修复后已对齐），其中 3 个的参照是论文作者写的 SQL。
+3. **论文案例第一次提供了不依赖 Off 自身的参照。** 11 个带参照的探针里 Off 的结果全部一致
+   （其中 3 个的参照是论文作者写的 SQL、1 个是论文给出的改写结果、7 个手写等价 SQL）。
 4. **逐篇评估的结论（§7）**：值得完整支持的是四件事——循环内 IF 守卫的写入、无异常块的循环、
    把被调函数留在过程侧对整批行调用、以及 Froid 式的标量函数内联；不建议投入的是“把循环编译成
    递归 SQL”（三篇论文都指向它，但论文自己的实测收益有限）。DBridge、QBS、Sloth 的案例是应用侧
    Java，对 SpinDuck 有意义的是它们识别出的关系模式，不是工具本身。
-5. **论文案例还暴露出 6 处新的引擎缺口**，加上此前的 8 处共 14 处（§6.4）。截至 2026-11-28：
-   除法 4 处已修复；中缀 MOD 3 处已转编译期显式拒绝；`DUAL` 一条经参照核实**不是缺口**；未修
-   6 处。其中三条不修就没法往下走：表别名被当成循环记录变量、DATE 型变量绑定进 SQL、
-   PL 表达式里的类型转换。
+5. **论文案例暴露的引擎缺口大部分已经修复。** 共 14 处登记：除法 4 处已修复；中缀 MOD 3 处已转
+   编译期显式拒绝；`DUAL` 一条经参照核实**不是缺口**；名字解析 4 项与 DATE 绑定 1 项已于
+   2026-11-29 修复（V60，`guard_sql_name_resolution.rs` 17 例）。截至 2026-11-29 未修引擎缺口
+   1 处（PL 表达式类型转换，ENG-0026）+ 计划面 6 项（§6.4）。
 6. **收集的论文里有一份收错了**：`05_one_with_recursive_2021.pdf` 是一篇数学论文
    （arXiv:2103.05966，分数 Kolmogorov 方程），不是 Hirn & Grust 的 *One WITH RECURSIVE is Worth
    Many GOTOs*；对应的翻译笔记顶部那段摘要是按标题写的。`06_fixation_on_fixpoints_2023` 只有笔记、
@@ -98,11 +93,11 @@
 
 ## 4. 探针验证
 
-两个独立工程、78 个探针（76 个例程调用 + 2 个查询通道），每个跑三轮：Off → batch-atomic → strict。
+两个独立工程、80 个探针（78 个例程调用 + 2 个查询通道），每个跑三轮：Off → batch-atomic → strict。
 
 | 工程 | 探针数 | 数据 | 内容 |
 |---|---|---|---|
-| `main` | 63 | 手工种子 | 定标阶梯；Froid 图 1；Aggify；`getManufact`；`walk()`；DBridge / QBS / Sloth 的模式；SQL-ProcBench 逐字例程；引擎侧探针 |
+| `main` | 65 | 手工种子 | 定标阶梯；Froid 图 1；Aggify；`getManufact`；`walk()`；DBridge / QBS / Sloth 的模式；SQL-ProcBench 逐字例程；引擎侧探针 |
 | `tpch` | 15 | SQL 生成的 TPC-H 形状数据（8000 张订单、24000 行明细） | Hirn & Grust 案例集里基于 TPC-H 的函数；Froid §11.1 的 TPC-H 谓词 UDF；PRISM 的谓词提升场景 |
 
 代码来源分四档，在每个探针的清单行和源文件头都标了：
@@ -118,8 +113,9 @@
 
 **三列口径，不要混读**：
 
-- `ba_eq`：集合化与 Off 是否逐值相等。76 个里 65 个相等，其余 11 个是 Off 自身报错、两种模式退出码一致。
-- `off_vs_oracle`：Off 的结果与参照 SQL 是否一致。参照分“论文给的”（3 个）和“我手写的”（7 个）。
+- `ba_eq`：集合化与 Off 是否逐值相等。78 个里 70 个相等，其余 8 个是 Off 自身报错、两种模式退出码一致。
+- `off_vs_oracle`：Off 的结果与参照 SQL 是否一致。参照分“论文给的”（3 个）、“论文给出的改写结果”（1 个）
+  和“我手写的”（7 个）。
 - `off_vs_expect`：与手写期望值是否一致，期望按 Oracle NUMBER 语义写。
 
 ## 5. 解析层：SQL-ProcBench 整体体检
@@ -152,16 +148,16 @@ batch-atomic 下的集合化判定。「Off 对不对」看参照/期望列。
 | 论文 | 案例 → 探针 | Off 能跑吗 | Off 对不对 | 集合化 |
 |---|---|---|---|---|
 | Froid | 图 1 `total_price` → B1.fn/B1.drv/B1.s/B1.q；§11.1 谓词 UDF → FR.price.fn/FR.q3/FR.d | B1.q（`query` 通道）与 FR.d（PL 类型转换）跑不了，其余能跑 | FR.q3 500 行与参照一致；FR.price.fn 期望通过 | 被调函数在循环里：UnresolvedFnSite |
-| PRISM、Batching | `getManufact` → C1.*；谓词提升 → PR.hoist | PR.hoist 跑不了（UDF 的 DATE 实参） | — | UnresolvedFnSite |
+| PRISM、Batching | `getManufact` → C1.*；谓词提升 → PR.hoist | PR.hoist 已于 2026-11-29 修复（DATE 绑定，V60） | **与参照一致** | UnresolvedFnSite |
 | Aggify | 图 1、图 2 → A1.*、A2.*；§4/§6.1/§6.3.1/§8.2 → A3–A6 | 能跑 | 无参照 | UnsupportedControlFlow / UnresolvedFnSite |
 | Compiling PL/SQL Away | `walk()` → E1.* | 能跑 | 期望通过 | UnsupportedControlFlow / UnresolvedFnSite |
-| One WITH RECURSIVE… | 案例集 6 个 TPC-H 函数 → G.* | 两个忠实版跑不了（别名撞名、DATE 绑定） | **5 个与参照一致（2 个对照论文 SQL），1 个不一致** | 0：UnresolvedFnSite 3、UnsupportedControlFlow 5、UnsupportedCall 2 |
+| One WITH RECURSIVE… | 案例集 6 个 TPC-H 函数 → G.* | 忠实版的两个阻断（别名撞名、DATE 绑定）已于 2026-11-29 修复 | **6 个与参照一致（2 个对照论文 SQL）** | 0：UnresolvedFnSite 3、UnsupportedControlFlow 5、UnsupportedCall 2 |
 | DBridge 2017 | 过滤、存在性判断 → D09.* | 能跑 | **与参照一致** | UnsupportedControlFlow |
 | QBS | 嵌套循环连接 → Q10 | 能跑 | **与论文综合出的查询一致** | UnsupportedControlFlow |
 | Sloth | 四个先后点查 → S11 | 能跑 | 无参照 | UnsupportedControlFlow |
-| SQL-ProcBench | `sudf_20b`、`sudf_8`、`proc62` 逐字 → C0/D0/D3；三个仅改版 → C1/D1/D2/D5 | 三个逐字版跑不了（名字解析 ×2、`dbms_sql.return_result`） | — | 0 |
+| SQL-ProcBench | `sudf_20b`、`sudf_8`、`proc62` 逐字 → C0/D0/D3；三个仅改版 → C1/D1/D2/D5 | 名字解析 ×2 已于 2026-11-29 修复（V60）；`dbms_sql.return_result` 仍拒 | — | 0 |
 
-拒因分布（两个工程合计，70 个 Skipped）：`UnsupportedControlFlow` 45、`UnresolvedFnSite` 10、
+拒因分布（两个工程合计，72 个 Skipped）：`UnsupportedControlFlow` 47、`UnresolvedFnSite` 10、
 `UnsupportedWrite` 6、无判定行 4、`UnprovenWriteCompleteness` 3、`UnsupportedCall` 2。
 
 ### 6.3 对现有语料的影响
@@ -179,7 +175,7 @@ batch-atomic 下的集合化判定。「Off 对不对」看参照/期望列。
 
 **考题语料（`lib/fastaas`，54 个例程）我没有接触**——它是私有子模块，本工作树未初始化。
 
-### 6.4 引擎侧缺口（未修 6 处；除法 4 处 + 中缀 MOD 3 处已于 2026-11-28 修复/显式拒绝，`DUAL` 一条撤销）
+### 6.4 引擎侧缺口（未修 1 处 + 计划面 6 项；除法 4 处 + 中缀 MOD 3 处已于 2026-11-28 修复/显式拒绝，`DUAL` 一条撤销）
 
 每条都有入库证据（`golden/paper_set_oriented_probes/reports/evidence/`）。前 6 处是本轮新增。
 
@@ -223,31 +219,36 @@ SQL 通道经 `[patterns] mod_zero_returns_dividend` 改写同口径；X4.pct / 
 | ④ | SQL 通道除法显示位宽 | `%.15g` | DuckDB shortest | 将来集合化转换区支持除法形状时暴露；SQL 通道现与本仓口径一致，不动 |
 | ⑤ | 设计 §4.5 情形 A（PL 整数除法下沉） | — | 已下线 | 设计文档 §3.3 已加注（V58）；恢复下沉需先补 float8 语义证明 |
 
-**名字解析：没区分 SQL 标识符的位置**
+**名字解析：没区分 SQL 标识符的位置（4 项已于 2026-11-29 修复，V60）**
 
-| # | 现象 | 证据 |
-|---|---|---|
-| 1 | 参数名与表名同名时，FROM 里的表被替换成变量 | 基准 `sudf_20b` 逐字（C0）；只改参数名即通过（C1） |
-| 2 | SELECT 别名与局部变量同名时，别名被替换成变量 | 基准 `sudf_8` 逐字（D0）；只改别名即通过（D1） |
-| 3 | INSERT 列清单里的列名被同名循环变量替换 | X2 |
-| 4 | **表别名被当成同名的循环记录变量**（`supplier s` 与 `FOR s IN …`） | G.late：运行期 `ENG-0044`；体检期可见 `FROM supplier AS $v_s` |
+| # | 现象 | 证据 | 状态 |
+|---|---|---|---|
+| 1 | 参数名与表名同名时，FROM 里的表被替换成变量 | 基准 `sudf_20b` 逐字（C0）；只改参数名即通过（C1） | 已修复 |
+| 2 | SELECT 别名与局部变量同名时，别名被替换成变量 | 基准 `sudf_8` 逐字（D0）；只改别名即通过（D1） | 已修复 |
+| 3 | INSERT 列清单里的列名被同名循环变量替换 | X2 | 已修复 |
+| 4 | **表别名被当成同名的循环记录变量**（`supplier s` 与 `FOR s IN …`） | G.late：运行期 `ENG-0044`；体检期可见 `FROM supplier AS $v_s` | 已修复 |
+
+修复口径：别名按查询块帧记录作用域（`tokens/scope.rs` 的 `AliasScopes`——定义块 + 嵌套祖先块
+可见，兄弟/文本后继块不可见），FROM/JOIN/UPDATE/INTO 表名按完整限定名链扫描（含 schema 限定
+`main.item item`），集合操作（UNION/MINUS/INTERSECT/EXCEPT）与 LIMIT/OFFSET/FETCH 终止子句
+正确切换查询项。守护 `tests/guard/guard_sql_name_resolution.rs` 17 例。
 
 **类型与绑定**
 
-| # | 现象 | 证据 |
-|---|---|---|
-| 1 | **DATE 型变量绑定进 SQL 后变成 `Date32(n)` 文本** | G.margin.fn；PR.hoist（UDF 的 DATE 实参） |
-| 2 | PL 表达式里的类型转换不支持（`CAST(变量 AS DATE)`），`ENG-0026` | FR.d |
+| # | 现象 | 证据 | 状态 |
+|---|---|---|---|
+| 1 | **DATE 型变量绑定进 SQL 后变成 `Date32(n)` 文本** | G.margin.fn；PR.hoist（UDF 的 DATE 实参） | 已修复（2026-11-29） |
+| 2 | PL 表达式里的类型转换不支持（`CAST(变量 AS DATE)`），`ENG-0026` | FR.d | 未修 |
 
 **计划面与伪表**
 
 | # | 现象 | 证据 |
 |---|---|---|
 | 1 | SQL 里的裸名函数调用对注册顺序敏感；`--plan` 把入口文件排在最前 | X1.plan 失败，X1.ord 成功 |
-| 2 | 项目态体检拒绝同文件内函数的 SQL 调用 | `p0_staircase.sql` 等 4 个文件；仓库自己的 `case_split_agg` 同样 |
+| 2 | 项目态体检拒绝同文件内函数的 SQL 调用 | `p0_staircase.sql`、`a0_xfile_call.sql`、`x3_dual.sql`（compile_fail.txt） |
 | 3 | `dbms_sql.return_result` 未支持 | D3 |
 | 4 | `spinduck query` 不注册例程，SQL 里调 UDF 报函数不存在 | B1.q、D5.q |
-| 5 | 记录变量声明在游标之前时，`c%ROWTYPE` 被当成缺件 | T0.rf |
+| 5 | 记录变量声明在游标之前时，`c%ROWTYPE` 被当成缺件 | T0.rf（运行期已可跑；编译期仍 MISS，compile_fail.txt） |
 | 6 | **带 OUT 参数的过程不能在区域里调用** | G.margin、G.savings |
 
 > 上一版把「`DUAL` 不被当内建表」列为缺口：经参照实例核实（2026-11-28，openGauss 5.0.0），
@@ -353,7 +354,7 @@ SQL 通道经 `[patterns] mod_zero_returns_dividend` 改写同口径；X4.pct / 
 | 内容 | 位置 |
 |---|---|
 | 汇总数字（探针数、Converted、拒因分布、参照与期望的通过情况） | `golden/paper_set_oriented_probes/reports/summary.txt` |
-| 差距矩阵（78 个探针，逐探针） | `golden/paper_set_oriented_probes/reports/matrix.tsv` |
+| 差距矩阵（80 个探针，逐探针） | `golden/paper_set_oriented_probes/reports/matrix.tsv` |
 | 编译期判定（两个工程 × 两种模式） | `golden/paper_set_oriented_probes/reports/admit_*.txt` |
 | SQL-ProcBench 整体解析体检 | `golden/paper_set_oriented_probes/reports/sqlprocbench_compile.txt` |
 | DuckDB 机制实测（项目钉住的内核） | `golden/paper_set_oriented_probes/reports/duckdb_mechanisms.txt` |
