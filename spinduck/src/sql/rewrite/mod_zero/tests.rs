@@ -492,6 +492,9 @@ fn should_classify_illegal_decimal_typemod_as_other() {
     // 合法边界不受影响：DECIMAL(1,0)/(1000,1)/(10) 仍按 s 判零
     assert_eq!(literal_class("0.4::DECIMAL(1,0)"), LitClass::Zero);
     assert_eq!(literal_class("0.04::DECIMAL(1000,1)"), LitClass::Zero);
+    // 十二轮矩阵⑦：合法小参数组同样按 s 舍入判零（0.04@scale1 → 0.0）
+    assert_eq!(literal_class("0.04::DECIMAL(3,1)"), LitClass::Zero);
+    assert_eq!(literal_class("0.04::DECIMAL(3, 1)"), LitClass::Zero);
     assert_eq!(literal_class("0.4::DECIMAL(10)"), LitClass::Zero);
 }
 

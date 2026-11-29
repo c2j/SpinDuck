@@ -782,3 +782,56 @@ fn should_reject_illegal_typemod_in_dynamic_sql_channel() {
         assert_eq!(error.code.0, want, "{dyn_sql} => {}", error.message);
     }
 }
+
+#[test]
+fn should_fold_legal_decimal_typemod_zero_divisor_like_gaussdb() {
+    // 十二轮矩阵⑦回归守护：`0.04::DECIMAL(3, 1)` 合法 typemod、cast 后
+    // 值 0.0（scale=1 四舍五入）→ MOD(n,0)=n 返回被除数（参照 9）。
+    // 覆盖安全路径（绑定形态 CASE）、unsafe 路径（literal_class→Zero
+    // 退化）、mod() 函数形式与窗口规约 spec 四格。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE cdtm(x BIGINT)",
+        "INSERT INTO cdtm VALUES (1),(2),(3)",
+        "CREATE TABLE out_dtm(a BIGINT, b BIGINT)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    for (fname, expr, from, want) in [
+        ("f_dt1", "9 % 0.04::DECIMAL(3, 1)", "sys_dummy", "dec9"),
+        ("f_dt2", "mod(9, 0.04::DECIMAL(3,1))", "sys_dummy", "dec9"),
+        ("f_dt3", "COUNT(*) % 0.04::DECIMAL(3, 1)", "cdtm", "int3"),
+    ] {
+        let sql = format!(
+            "CREATE OR REPLACE FUNCTION {fname} RETURN NUMBER IS \
+             v NUMBER; BEGIN SELECT {expr} INTO v FROM {from}; RETURN v; END;"
+        );
+        eng.register(&sql).unwrap();
+        let got = eng.call(fname, &[]).unwrap().return_value;
+        match want {
+            "dec9" => assert_eq!(got, Some(SpinValue::Decimal(90, 38, 1)), "{expr}"),
+            _ => assert_eq!(got, Some(SpinValue::Int(3)), "{expr}"),
+        }
+    }
+    // 窗口规约 spec 同口径：除数折叠为 0 → ORDER BY 键 = x 本身
+    // （累计和 1,3,6，参照同 `0.4::INTEGER` 形态）。
+    let sql = "CREATE PROCEDURE p_dtm IS BEGIN \
+        FOR r IN SELECT x, SUM(x) OVER (ORDER BY x % 0.04::DECIMAL(3, 1)) AS m \
+        FROM cdtm ORDER BY x LOOP \
+        INSERT INTO out_dtm VALUES (r.x, r.m); END LOOP; END;";
+    eng.register(sql).unwrap();
+    eng.call("p_dtm", &[]).unwrap();
+    let got = eng
+        .ex
+        .query("SELECT a, b FROM out_dtm ORDER BY a", &BindMap::new())
+        .unwrap()
+        .fetch_many(10);
+    assert_eq!(
+        got,
+        vec![
+            vec![SpinValue::Int(1), SpinValue::Int(1)],
+            vec![SpinValue::Int(2), SpinValue::Int(3)],
+            vec![SpinValue::Int(3), SpinValue::Int(6)],
+        ]
+    );
+}
