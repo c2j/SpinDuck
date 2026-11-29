@@ -1012,23 +1012,167 @@ fn should_not_reject_legal_cast_outside_mod_operands() {
 }
 
 #[test]
-fn should_reject_float_divisor_with_aggregate_operand() {
-    // unsafe + 族不可证 → BIZ-0136（typeof 分派会二次求值聚合）
+fn should_fold_float_divisor_with_count_aggregate_like_gaussdb() {
+    // 十六轮①：COUNT 结果族可证整数族——unsafe 操作数 + 浮点族字面量
+    // 除数按 int8 解析（rint→int8，MOD(n,0)=n），不再 BIZ-0136 误拒。
+    // 参照 openGauss A：`COUNT(*) % 0.4::DP` = count（rint→0）；
+    // `COUNT(*) % 1.5::DP` = count % 2。cfrac 3 行 → 3 与 1。
     let mut eng = engine();
-    let sql = "CREATE OR REPLACE FUNCTION f_ag RETURN NUMBER IS \
-         v NUMBER; BEGIN \
-         SELECT COUNT(*) % 0.4::DOUBLE PRECISION INTO v FROM sys_dummy; \
-         RETURN v; END;";
-    let err = eng.register(sql).unwrap_err();
-    assert_eq!(err.code.0, "BIZ-0136", "{err}");
+    for sql in [
+        "CREATE TABLE cagg(x BIGINT)",
+        "INSERT INTO cagg VALUES (1),(2),(3)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    for (fname, expr, want) in [
+        (
+            "f_ag1",
+            "COUNT(*) % 0.4::DOUBLE PRECISION",
+            SpinValue::Int(3),
+        ),
+        (
+            "f_ag2",
+            "COUNT(*) % 1.5::DOUBLE PRECISION",
+            SpinValue::Int(1),
+        ),
+        ("f_ag3", "COUNT(*) % 0.4::REAL", SpinValue::Int(3)),
+        (
+            "f_ag4",
+            "COUNT(x) % 1.5::DOUBLE PRECISION",
+            SpinValue::Int(1),
+        ),
+    ] {
+        let sql = format!(
+            "CREATE OR REPLACE FUNCTION {fname} RETURN NUMBER IS \
+             v NUMBER; BEGIN SELECT {expr} INTO v FROM cagg; RETURN v; END;"
+        );
+        eng.register(&sql)
+            .unwrap_or_else(|e| panic!("{expr} register: {e}"));
+        assert_eq!(
+            eng.call(fname, &[]).unwrap().return_value,
+            Some(want),
+            "{expr}"
+        );
+    }
 }
 
 #[test]
-fn should_not_panic_on_extreme_exponent_divisor() {
-    // 十四轮④：极端指数字面量不得 panic（i64::MIN 指数下溢方向 →
-    // 值≈0 → 零模返回被除数）。
+fn should_still_reject_float_divisor_with_unproven_aggregate() {
+    // 其余聚合返回类型依赖参数 → 族不可证 → 仍 BIZ-0136（不误放）。
     let mut eng = engine();
-    // 下溢字面量经 DuckDB 得 0.0（DOUBLE）→ CASE 统一 DOUBLE → 1.0
-    let got = eval_select(&mut eng, "1 % 1.0e-9223372036854775808");
-    assert_eq!(got, SpinValue::Decimal(1_000_000, 38, 6));
+    eng.ex
+        .execute("CREATE TABLE sagg(x BIGINT)", &BindMap::new())
+        .unwrap();
+    eng.ex
+        .execute("INSERT INTO sagg VALUES (1),(2),(3)", &BindMap::new())
+        .unwrap();
+    for (fname, expr) in [
+        ("f_sg1", "SUM(x) % 1.5::DOUBLE PRECISION"),
+        ("f_sg2", "MIN(x) % 0.4::DOUBLE PRECISION"),
+    ] {
+        let sql = format!(
+            "CREATE OR REPLACE FUNCTION {fname} RETURN NUMBER IS \
+             v NUMBER; BEGIN SELECT {expr} INTO v FROM sagg; RETURN v; END;"
+        );
+        let error = eng.register(&sql).unwrap_err();
+        assert_eq!(error.code.0, "BIZ-0136", "{expr} => {}", error.message);
+    }
+}
+
+#[test]
+fn should_resolve_real_family_divisor_via_float4_rint() {
+    // 十六轮②：REAL/FLOAT(24) 先按 float4 精度舍入再 rint——
+    // `1.499999999` 的 float4 值是 1.5（rint→2），f64 直解是
+    // 1.499999999（rint→1）。参照 openGauss A：`3 % …::REAL` = 1、
+    // `1.499999999::REAL % 3` = 2；裸 FLOAT/DOUBLE 同 DP 口径 = 0/1。
+    for (expr, want) in [
+        ("3 % 1.499999999::REAL", SpinValue::Int(1)),
+        ("3 % 1.499999999::FLOAT(24)", SpinValue::Int(1)),
+        ("1.499999999::REAL % 3", SpinValue::Int(2)),
+        ("3 % 1.499999999::FLOAT", SpinValue::Int(0)),
+        ("3 % 1.499999999::DOUBLE PRECISION", SpinValue::Int(0)),
+    ] {
+        let mut eng = engine();
+        assert_eq!(eval_select(&mut eng, expr), want, "{expr}");
+    }
+}
+
+#[test]
+fn should_reject_numeric_literal_out_of_gauss_range_e2e() {
+    // 十六轮④：|指数|>1000 / 小数位 >16383 在 openGauss 是语法/溢出
+    // 错误——改写层 BIZ-0136 显式拒绝（旧实现 saturating 下溢静默
+    // 按零值走零模返回被除数）。
+    let mut eng = engine();
+    eng.ex
+        .execute("CREATE TABLE t_er(x BIGINT)", &BindMap::new())
+        .unwrap();
+    eng.ex
+        .execute("INSERT INTO t_er VALUES (1)", &BindMap::new())
+        .unwrap();
+    for (fname, expr, from) in [
+        (
+            "f_er1",
+            "1 % 1.0e-9223372036854775808::INTEGER",
+            "sys_dummy",
+        ),
+        (
+            "f_er2",
+            "x % 1.0e-9223372036854775808::DOUBLE PRECISION",
+            "t_er",
+        ),
+        ("f_er3", "1 % 1e-1001::DOUBLE PRECISION", "sys_dummy"),
+    ] {
+        let sql = format!(
+            "CREATE OR REPLACE FUNCTION {fname} RETURN NUMBER IS \
+             v NUMBER; BEGIN SELECT {expr} INTO v FROM {from}; RETURN v; END;"
+        );
+        let error = eng.register(&sql).unwrap_err();
+        assert_eq!(error.code.0, "BIZ-0136", "{expr} => {}", error.message);
+    }
+}
+
+#[test]
+fn should_lock_result_typeof_column_operand_float_divisor() {
+    // 十六轮⑤：值语义已对齐（int8 解析），但 CASE 两分支统一后的
+    // 结果类型仍是 DECIMAL(38,6)——openGauss `pg_typeof` 参照为
+    // integer。类型面漂移是文本改写层无列类型信息的固有限制：
+    // typeof 分派必须单表达式定型，无法按行给出不同结果类型。
+    // 此处以 typeof() 断言**锁定当前可观察行为**并显式登记分歧，
+    // 防止后续改动静默改变类型面。
+    let mut eng = engine();
+    for sql in [
+        "CREATE TABLE t_ty(x INTEGER)",
+        "INSERT INTO t_ty VALUES (3)",
+    ] {
+        eng.ex.execute(sql, &BindMap::new()).unwrap();
+    }
+    let rewritten =
+        spinduck_core::sql::rewrite_mod_zero("SELECT typeof(x % 1.5::DOUBLE PRECISION) FROM t_ty")
+            .unwrap();
+    let mut s = eng.ex.query(&rewritten, &BindMap::new()).unwrap();
+    let got = s.fetch_many(1);
+    assert_eq!(got.len(), 1);
+    // DuckDB typeof() 返回类型名文本；DECIMAL(38,6) 为当前统一类型
+    let ty = match &got[0][0] {
+        SpinValue::Str(s) => s.clone(),
+        other => panic!("typeof 应返回字符串，实得 {other:?}"),
+    };
+    assert!(
+        ty.contains("DECIMAL") || ty.contains("DOUBLE"),
+        "类型面漂移锁定：{ty}（openGauss 参照 integer）"
+    );
+}
+
+#[test]
+fn should_reject_extreme_exponent_divisor_like_gaussdb() {
+    // 十六轮④：`1.0e-9223372036854775808` 超出 openGauss 数值字面量
+    // 词法域（|指数|>1000 → 语法错误）——改写层 BIZ-0136 显式拒绝；
+    // 旧实现 saturating 下溢按零值走零模返回被除数 1.0（错误行为，
+    // 曾被"不 panic + Decimal(1.0)"断言固化成绿色）。
+    let mut eng = engine();
+    let sql = "CREATE OR REPLACE FUNCTION f_ex RETURN NUMBER IS \
+         v NUMBER; BEGIN SELECT 1 % 1.0e-9223372036854775808 \
+         INTO v FROM sys_dummy; RETURN v; END;";
+    let error = eng.register(sql).unwrap_err();
+    assert_eq!(error.code.0, "BIZ-0136", "{error}");
 }

@@ -10,7 +10,8 @@
 use crate::error::EngineError;
 
 use super::{
-    float_lit_plan, literal_class, literal_family, FloatLitPlan, LitClass, Operand, OperandFamily,
+    aggregate_family, float_lit_plan, literal_class, literal_family, FloatLitPlan, LitClass,
+    Operand, OperandFamily,
 };
 
 /// `(a % b % c)` 左结合折成嵌套零模守卫（产物不含 `mod(`，见模块头注释）。
@@ -65,7 +66,20 @@ fn first_operand(operands: &[Operand], via_mod_call: bool) -> (String, OperandFa
             return (r.to_string(), OperandFamily::Int);
         }
     }
-    (first.text.clone(), literal_family(&first.text))
+    (first.text.clone(), operand_family(first))
+}
+
+/// 操作数类型族：字面量族优先；unsafe（聚合/窗口/子查询）操作数再按
+/// 聚合返回类型补证——COUNT 系恒整数族（十六轮①：`COUNT(*) % 0.4::DP`
+/// 参照按 int8 解析，旧实现 Unknown 一律 BIZ-0136 误拒合法聚合；
+/// 其余聚合/窗口/子查询返回类型依赖参数，仍 Unknown → 显式拒绝）。
+fn operand_family(op: &Operand) -> OperandFamily {
+    let fam = literal_family(&op.text);
+    if fam == OperandFamily::Unknown && op.unsafe_ctx {
+        aggregate_family(&op.text)
+    } else {
+        fam
+    }
 }
 
 /// `%` 中缀的浮点字面量除数计划；`mod()` 来源恒 NotFloat（数值口径）。
@@ -91,7 +105,7 @@ fn unsafe_step(
     plan: FloatLitPlan,
 ) -> Result<(String, OperandFamily), EngineError> {
     match plan {
-        FloatLitPlan::Overflow => Err(EngineError::business(
+        FloatLitPlan::Overflow | FloatLitPlan::Underflow => Err(EngineError::business(
             136,
             "MOD zero-guard: float divisor out of int8 range",
         )),
@@ -143,7 +157,7 @@ fn safe_step(
     plan: FloatLitPlan,
 ) -> Result<(String, OperandFamily), EngineError> {
     let (bind_text, else_expr, int_mod) = match plan {
-        FloatLitPlan::Overflow => {
+        FloatLitPlan::Overflow | FloatLitPlan::Underflow => {
             return Err(EngineError::business(
                 136,
                 "MOD zero-guard: float divisor out of int8 range",
@@ -219,7 +233,7 @@ fn fold_in_spec(operands: &[Operand], via_mod_call: bool) -> Result<String, Engi
     for op in &operands[1..] {
         let plan = float_plan_of(&op.text, via_mod_call);
         match plan {
-            FloatLitPlan::Overflow => {
+            FloatLitPlan::Overflow | FloatLitPlan::Underflow => {
                 return Err(EngineError::business(
                     136,
                     "MOD zero-guard: float divisor out of int8 range",

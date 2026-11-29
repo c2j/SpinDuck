@@ -12,10 +12,10 @@
 use ogsql_parser::token::tokenizer::Tokenizer;
 use ogsql_parser::token::Token;
 
-use super::super::concat::type_suffix_at;
+use super::super::concat::{match_paren, type_suffix_at};
 use super::operand::{
-    numeric_literal_parts, strip_parens, DECIMAL_CAST_TYPES, DOUBLE_CAST_TYPES, INT_CAST_TYPES,
-    REAL_CAST_TYPES,
+    extend_postfix, float_token_out_of_range, numeric_literal_parts, strip_parens,
+    DECIMAL_CAST_TYPES, DOUBLE_CAST_TYPES, INT_CAST_TYPES, REAL_CAST_TYPES,
 };
 
 // ── V61 十四轮③：int % 浮点族 的 openGauss int8 解析 ──
@@ -38,6 +38,8 @@ pub(crate) enum FloatLitPlan {
     Rint(i64),
     /// rint 超出 int8（openGauss 报 integer out of range）→ BIZ-0136
     Overflow,
+    /// cast 目标精度下溢为 0（openGauss 报 out of range）→ BIZ-0136
+    Underflow,
 }
 
 /// 判定 `text` 是否为 `<数值>::<REAL/DOUBLE/FLOAT 族>` 且给出 rint 值。
@@ -93,24 +95,62 @@ pub(crate) fn float_lit_plan(text: &str) -> FloatLitPlan {
     if !REAL_CAST_TYPES.contains(&name) && !DOUBLE_CAST_TYPES.contains(&name) {
         return FloatLitPlan::NotFloat;
     }
+    // 精度族（十六轮②）：REAL/FLOAT4 与 FLOAT(p≤24) 先按 float4 舍入
+    // 再 rint——`1.499999999::REAL` 的 float4 值是 1.5（rint→2），直接
+    // f64 解析得 1.499999999（rint→1）→ `3 % …::REAL` 参照 1、旧实现 0。
+    // 裸 FLOAT 与 p>24 为双精度（openGauss 实测 `::FLOAT` 与 `::DP` 同值）。
+    let single = match name {
+        "REAL" | "FLOAT4" => true,
+        "FLOAT" => match suffix.params.as_deref() {
+            Some([p]) => (1..=24).contains(p),
+            None => false,
+            _ => return FloatLitPlan::NotFloat,
+        },
+        _ => false,
+    };
     // FLOAT(p)：p>24 为双精度、p≤24 单精度——rint 语义两族一致，不区分
     let base = strip_parens(&toks, &sig[..p]);
+    // 词法域外字面量（|指数|>1000、小数位 >16383）在参照侧是语法错误——
+    // operand_of 已显式拒绝，此处兜底防御直调（十六轮④）。
+    if base
+        .iter()
+        .any(|&j| matches!(&toks[j].token, Token::Float(s) if float_token_out_of_range(s)))
+    {
+        return FloatLitPlan::NotFloat;
+    }
     let Some((mantissa, exp10)) = numeric_literal_parts(&toks, base) else {
         return FloatLitPlan::NotFloat;
     };
     if mantissa.is_empty() {
         return FloatLitPlan::Rint(0); // 值恰为 0 → rint 0
     }
-    // f64 往返：M×10^e；指数钳位 ±400（超出即溢出/下溢，方向与
-    // Overflow/Rint(0) 判定一致）。负号是独立 Minus 词元（numeric_
-    // literal_parts 只取字面量值）——rint 保符号。
+    // 十进制重建交给 std parse（正确舍入的 f64）——替代 m×10^e 的
+    // 中间舍入/下溢吞零（`9.99e-324` 经 powi 分解会被误算成 0）。
+    // 负号是独立 Minus 词元（numeric_literal_parts 只取字面量值）——
+    // rint 保符号。
     let neg = matches!(base.first().map(|&j| &toks[j].token), Some(Token::Minus));
-    let m_val = mantissa.parse::<f64>().unwrap_or(f64::INFINITY);
-    let v = m_val * 10f64.powi(exp10.clamp(-400, 400) as i32);
+    let v = format!("{}e{}", mantissa, exp10)
+        .parse::<f64>()
+        .unwrap_or(f64::INFINITY);
+    // 非零尾数解析为 0 = f64 下溢——openGauss cast 报 out of range
+    if v == 0.0 {
+        return FloatLitPlan::Underflow;
+    }
     let v = if neg { -v } else { v };
     if !v.is_finite() {
         return FloatLitPlan::Overflow;
     }
+    // float4 精度族：先按 f32（round-to-nearest-even）舍入再转 f64 rint；
+    // f32 下溢为 0 同样对应 openGauss out of range 错误。
+    let v = if single {
+        let v32 = v as f32;
+        if v32 == 0.0 {
+            return FloatLitPlan::Underflow;
+        }
+        v32 as f64
+    } else {
+        v
+    };
     let r = v.round_ties_even();
     // int8 域 [-2^63, 2^63)；f64 端点 2^63 精确可表示
     if r < -9_223_372_036_854_775_808.0 || r >= 9_223_372_036_854_775_808.0 {
@@ -191,6 +231,62 @@ pub(crate) fn literal_family(text: &str) -> OperandFamily {
             _ => OperandFamily::Unknown,
         },
         _ => OperandFamily::Unknown,
+    }
+}
+
+/// unsafe 操作数的结果类型族补证（十六轮①）：仅 `COUNT(...)` 聚合
+/// 可证整数族（bigint）；其余聚合/窗口/子查询返回类型依赖参数 →
+/// Unknown。要求操作数**整体**就是一次 COUNT 调用加可选后缀
+/// （OVER/FILTER/WITHIN GROUP）——`COUNT(*)+0.5` 这类复合表达式
+/// 不得误判（其和为数值族，float 除数应走数值口径）。
+/// `COUNT(*) % 0.4::DP` 参照按 int8 解析（rint→0 → MOD(n,0)=n），
+/// 旧实现 Unknown 一律 BIZ-0136 误拒合法聚合。
+pub(crate) fn aggregate_family(text: &str) -> OperandFamily {
+    use OperandFamily::*;
+    let Ok(toks) = Tokenizer::new(text).tokenize() else {
+        return Unknown;
+    };
+    if toks
+        .iter()
+        .any(|t| matches!(t.token, Token::Comment(_) | Token::Hint(_)))
+    {
+        return Unknown;
+    }
+    let sig: Vec<usize> = (0..toks.len())
+        .filter(|&j| !matches!(toks[j].token, Token::Eof))
+        .collect();
+    let sig = strip_parens(&toks, &sig);
+    let Some(&first) = sig.first() else {
+        return Unknown;
+    };
+    let is_count = match &toks[first].token {
+        Token::Ident(s) => s.eq_ignore_ascii_case("count"),
+        Token::Keyword(_) => {
+            text[toks[first].span.start..toks[first].span.end].eq_ignore_ascii_case("count")
+        }
+        _ => false,
+    };
+    if !is_count {
+        return Unknown;
+    }
+    let Some(&lp) = sig.get(1) else {
+        return Unknown;
+    };
+    if !matches!(toks[lp].token, Token::LParen) {
+        return Unknown;
+    }
+    if match_paren(&toks, lp).is_none() {
+        return Unknown;
+    }
+    // 括号闭合后只允许聚合后缀（OVER/FILTER/WITHIN GROUP 连同其
+    // 规约括号）；typecast（`COUNT(*)::VARCHAR`）与任何其他词元
+    // 都使族不可证。判定在 sig（已剥外层括号）空间：后缀消费必须
+    // 覆盖 sig 末尾词元，下标比较用 toks 坐标。
+    let close = match_paren(&toks, lp).unwrap_or(toks.len());
+    let j = extend_postfix(text, &toks, close);
+    match sig.last() {
+        Some(&last) if j > last => Int,
+        _ => Unknown,
     }
 }
 

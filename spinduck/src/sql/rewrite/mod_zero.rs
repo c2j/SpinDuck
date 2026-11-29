@@ -34,7 +34,9 @@ mod fold;
 mod operand;
 mod typemod;
 
-pub(crate) use floatlit::{float_lit_plan, literal_family, FloatLitPlan, OperandFamily};
+pub(crate) use floatlit::{
+    aggregate_family, float_lit_plan, literal_family, FloatLitPlan, OperandFamily,
+};
 use fold::fold;
 use operand::extend_postfix;
 pub(crate) use operand::{literal_class, operand_unsafe, LitClass};
@@ -237,6 +239,16 @@ fn operand_of(
         return Err(EngineError::business(
             136,
             "MOD zero-guard: illegal type modifier in operand",
+        ));
+    }
+    // 十六轮④：超出 openGauss 数值字面量词法域的 Float（|指数|>1000、
+    // 小数位 >16383）在参照侧是语法/溢出错误——显式拒绝，不静默按
+    // 零值分类或原生路径放行（`1.0e-9223372036854775808` 旧实现经
+    // saturating 下溢被当成 0 → 零模返回被除数）。
+    if operand::has_out_of_range_float(&orig) {
+        return Err(EngineError::business(
+            136,
+            "MOD zero-guard: numeric literal out of range",
         ));
     }
     let unsafe_ctx = operand_unsafe(&orig);

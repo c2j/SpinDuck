@@ -724,15 +724,47 @@ fn should_dispatch_float_divisor_inside_over_spec() {
 }
 
 #[test]
-fn should_reject_float_divisor_with_untyped_unsafe_operand() {
-    // unsafe + Unknown 族 → BIZ-0136（不可重复求值，族不可证）
+fn should_fold_float_divisor_with_count_aggregate_operand() {
+    // 十六轮①：COUNT 系聚合结果族可证为整数族（bigint）——unsafe 操作数
+    // + 浮点字面量除数按 int8 解析分流，不再整体 BIZ-0136（参照
+    // `COUNT(*) % 0.4::DP` = MOD(count, rint→0) = count 本身；
+    // `COUNT(*) % 1.5::DP` = count % 2）。
+    assert_eq!(
+        rewrite_mod_zero("SELECT COUNT(*) % 0.4::DOUBLE PRECISION FROM t").unwrap(),
+        "SELECT COUNT(*) FROM t"
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT COUNT(*) % 1.5::DOUBLE PRECISION FROM t").unwrap(),
+        "SELECT COUNT(*) % 2 FROM t"
+    );
+    // COUNT(DISTINCT …)/FILTER/OVER 后缀同族；其余聚合仍 Unknown → 拒绝
+    assert_eq!(
+        rewrite_mod_zero("SELECT COUNT(DISTINCT x) % 1.5::DOUBLE PRECISION FROM t").unwrap(),
+        "SELECT COUNT(DISTINCT x) % 2 FROM t"
+    );
     for sql in [
-        "SELECT COUNT(*) % 0.4::DOUBLE PRECISION FROM t",
-        "SELECT COUNT(*) % 1.5::DOUBLE PRECISION FROM t",
+        "SELECT SUM(x) % 1.5::DOUBLE PRECISION FROM t",
+        "SELECT MIN(x) % 0.4::DOUBLE PRECISION FROM t",
+        "SELECT (COUNT(*) + 0.5) % 1.5::DOUBLE PRECISION FROM t",
+        "SELECT (SELECT max(y) FROM t2) % 1.5::DOUBLE PRECISION FROM t",
     ] {
         let err = rewrite_mod_zero(sql).unwrap_err();
         assert_eq!(err.code.0, "BIZ-0136", "{sql} => {}", err.message);
     }
+}
+
+#[test]
+fn should_classify_count_family_only_for_bare_aggregate() {
+    use OperandFamily::*;
+    assert_eq!(aggregate_family("COUNT(*)"), Int);
+    assert_eq!(aggregate_family("count(x)"), Int);
+    assert_eq!(aggregate_family("COUNT(*) FILTER (WHERE x > 0)"), Int);
+    assert_eq!(aggregate_family("(COUNT(*))"), Int);
+    // 复合表达式/typecast/其他聚合 → 不可证
+    assert_eq!(aggregate_family("COUNT(*) + 0.5"), Unknown);
+    assert_eq!(aggregate_family("COUNT(*)::VARCHAR"), Unknown);
+    assert_eq!(aggregate_family("SUM(x)"), Unknown);
+    assert_eq!(aggregate_family("x"), Unknown);
 }
 
 #[test]
@@ -779,29 +811,121 @@ fn should_treat_varchar2_nvarchar2_as_legal_typmod_family() {
     }
 }
 
-// ── 十四轮复审④：极端指数健壮性（不得 panic）──
+// ── 十四轮复审④ + 十六轮④：极端指数/词法域外字面量显式拒绝 ──
 
 #[test]
-fn should_not_panic_on_extreme_exponent_literals() {
-    // i64::MIN 指数 + 小数位 → 旧实现 exp-frac_len 下溢 panic
+fn should_reject_numeric_literal_out_of_gauss_range() {
+    // openGauss 实测：|指数|>1000 → "invalid input syntax for type
+    // numeric"；小数位 >16383 → "value overflows numeric format"。
+    // 改写层显式 BIZ-0136——旧实现 saturating 下溢把
+    // `1.0e-9223372036854775808` 当 0 → 零模返回被除数（错误行为
+    // 曾被"不 panic"断言固化成绿色）。
     for sql in [
         "SELECT 1 % 1.0e-9223372036854775808",
         "SELECT 1 % 1.0e-9223372036854775808::INTEGER",
         "SELECT x % 1.0e-9223372036854775808::DOUBLE PRECISION",
         "SELECT x % 1.0e+9223372036854775807::DOUBLE PRECISION",
+        "SELECT x % 1e-1001::DOUBLE PRECISION",
+        "SELECT x % 1e1001",
+        "SELECT COUNT(*) % 1.0e-9223372036854775808::DOUBLE PRECISION FROM t",
     ] {
-        let _ = rewrite_mod_zero(sql); // 只要求不 panic
+        let err = rewrite_mod_zero(sql).unwrap_err();
+        assert_eq!(err.code.0, "BIZ-0136", "{sql} => {}", err.message);
     }
-    // 下溢方向：值≈0 → rint 0 → int 族替换/折叠
+    // 词法域内边界不受影响：|e|=1000 的合法字面量照常分类
+    // （`1.0e-300::DP` 值非零、rint→0；`1.0e-1000` 本身 f64 下溢
+    // → Underflow，与 openGauss cast out of range 同向拒绝）
     assert_eq!(
-        float_lit_plan("1.0e-9223372036854775808::DOUBLE PRECISION"),
+        float_lit_plan("1.0e-300::DOUBLE PRECISION"),
         FloatLitPlan::Rint(0)
     );
-    // 上溢方向：rint 超 int8 → Overflow（fold 层 BIZ-0136）
     assert_eq!(
-        float_lit_plan("1.0e+9223372036854775807::DOUBLE PRECISION"),
-        FloatLitPlan::Overflow
+        float_lit_plan("1.0e-1000::DOUBLE PRECISION"),
+        FloatLitPlan::Underflow
     );
+    assert_eq!(float_token_out_of_range_pub("1.0e1000"), false);
+    assert_eq!(float_token_out_of_range_pub("1.0e1001"), true);
+    assert_eq!(float_token_out_of_range_pub("1.0e-1001"), true);
+}
+
+#[test]
+fn should_plan_float4_precision_for_real_family() {
+    // 十六轮②：REAL/FLOAT4/FLOAT(p≤24) 先按 float4 舍入再 rint——
+    // `1.499999999` 的 float4 值是 1.5（rint→2）；裸 FLOAT 与
+    // FLOAT(p>24)/DOUBLE 族保持 f64 口径（rint→1）。
+    use FloatLitPlan::*;
+    for text in [
+        "1.499999999::REAL",
+        "1.499999999::FLOAT(24)",
+        "1.499999999::FLOAT4",
+        "(1.499999999::REAL)",
+    ] {
+        assert_eq!(float_lit_plan(text), Rint(2), "{text}");
+    }
+    for text in [
+        "1.499999999::DOUBLE PRECISION",
+        "1.499999999::FLOAT",
+        "1.499999999::FLOAT(25)",
+        "1.499999999::FLOAT(53)",
+        "1.499999999::FLOAT8",
+    ] {
+        assert_eq!(float_lit_plan(text), Rint(1), "{text}");
+    }
+}
+
+#[test]
+fn should_fold_real_family_divisor_via_float4_rint() {
+    // 端到端形态：`3 % 1.499999999::REAL` = 3 % 2 = 1（参照 openGauss
+    // A = 1；旧实现 f64 直解 rint→1 → 3%1=0）。对称被除数同口径：
+    // `1.499999999::REAL % 3` = 2 % 3 = 2（参照 2）。
+    assert_eq!(
+        rewrite_mod_zero("SELECT 3 % 1.499999999::REAL").unwrap(),
+        format!("SELECT {}", bound("3", "2"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT 1.499999999::REAL % 3").unwrap(),
+        format!("SELECT {}", bound("2", "3"))
+    );
+    assert_eq!(
+        rewrite_mod_zero("SELECT 3 % 1.499999999::FLOAT(24)").unwrap(),
+        format!("SELECT {}", bound("3", "2"))
+    );
+}
+
+#[test]
+fn should_classify_long_tail_literal_by_full_comparison() {
+    // 十六轮③：`0.`+10002 个 9 `::INTEGER` cast 后舍入为 1（参照）——
+    // 旧实现 d>10_000 阈值误判 Zero → unsafe 路径退化为被除数。
+    let lit = format!("(0.{} )::INTEGER", "9".repeat(10002));
+    let lit = lit.replace(" ", "");
+    assert_eq!(literal_class(&lit), LitClass::NonZero);
+    // 对照：真正趋零的长尾小数仍判 Zero（0.000…04::DECIMAL(10,1)）
+    let tiny = format!("0.{}4::DECIMAL(10,1)", "0".repeat(20));
+    assert_eq!(literal_class(&tiny), LitClass::Zero);
+}
+
+#[test]
+fn should_reject_float_literal_underflowing_target_precision() {
+    // openGauss：numeric→float8 下溢报 "out of range"（`1e-324::DP`
+    // 拒、`1e-320::DP` 收）→ 改写层 BIZ-0136，不静默按零值走零模。
+    use FloatLitPlan::*;
+    assert_eq!(float_lit_plan("1e-400::DOUBLE PRECISION"), Underflow);
+    assert_eq!(float_lit_plan("1e-46::REAL"), Underflow);
+    assert_eq!(float_lit_plan("1e-320::DOUBLE PRECISION"), Rint(0));
+    assert_eq!(float_lit_plan("1e-45::REAL"), Rint(0));
+    for sql in [
+        "SELECT x % 1e-400::DOUBLE PRECISION",
+        "SELECT COUNT(*) % 1e-400::DOUBLE PRECISION FROM t",
+    ] {
+        let err = rewrite_mod_zero(sql).unwrap_err();
+        assert_eq!(err.code.0, "BIZ-0136", "{sql} => {}", err.message);
+    }
+}
+
+/// 词法域判定的测试别名（float_token_out_of_range 为 pub(super)，
+/// tests 子模块经 super::operand 路径访问）。
+fn float_token_out_of_range_pub(s: &str) -> bool {
+    super::operand::float_token_out_of_range(s)
 }
 
 // ── 十四轮复审②：MOD 操作数区间定位（gate 收窄依据）──

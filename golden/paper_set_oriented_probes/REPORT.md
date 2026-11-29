@@ -1,6 +1,6 @@
 # 论文探针差距报告
 
-> 被测：`spinduck 0.4.0`，分支 `fix/infix-mod-reject`（= #68 之上叠加「中缀 MOD 显式拒绝 + % 取余」，未提交），2026-11-28 复跑。
+> 被测：`spinduck 0.4.0`，分支 `fix/infix-mod-reject`（PR #69：中缀 MOD 显式拒绝 + % 取余零模守卫），2026-11-28 复跑。
 > 复现：`bash run_probes.sh`（约 3 分钟）；原始产物在 `reports/`，汇总数字在 `reports/summary.txt`。
 > 面向决策的汇总版（含逐篇论文的可行性与价值评估）：`docs/performance-optimization/docs/spinduck-set-oriented-gap-report.md`。
 > 口径见 [README.md](README.md)——**等价性基准是 Off 自己**，没有 GaussDB 参照侧；Off 本身对不对另看参照列与期望列。

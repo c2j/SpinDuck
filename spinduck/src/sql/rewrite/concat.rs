@@ -263,7 +263,7 @@ fn type_word_continues(prev: &str, cand: &str) -> bool {
         ("DOUBLE", "PRECISION")
             | ("CHARACTER", "VARYING")
             | ("CHAR", "VARYING")
-            | ("NATIONAL", "CHARACTER")
+            | ("NATIONAL", "CHARACTER" | "CHAR")
             | ("TIMESTAMP", "WITH" | "WITHOUT")
             | ("TIME", "WITH" | "WITHOUT" | "ZONE")
             | ("WITH", "TIME")
@@ -540,6 +540,21 @@ mod tests {
         assert_eq!(
             rewrite_concat("UPDATE t SET msg = '组合申购赎回ETF子过程调用错误:' || p_o_succeed"),
             "UPDATE t SET msg = concat('组合申购赎回ETF子过程调用错误:', p_o_succeed)"
+        );
+    }
+
+    #[test]
+    fn should_consume_national_char_multiword_type_suffix() {
+        // 十六轮⑥：`NATIONAL CHAR` 多词类型名整体消费——旧实现只认
+        // NATIONAL CHARACTER，`CHAR` 留在主元边界外把链拆断
+        // （`'A' || '1'::NATIONAL CHAR || 'B'` 参照 A1B）。
+        assert_eq!(
+            rewrite_concat("SELECT 'A' || '1'::NATIONAL CHAR || 'B'"),
+            "SELECT concat('A', '1'::NATIONAL CHAR, 'B')"
+        );
+        assert_eq!(
+            rewrite_concat("SELECT 'A' || '1'::NATIONAL CHAR VARYING || 'B'"),
+            "SELECT concat('A', '1'::NATIONAL CHAR VARYING, 'B')"
         );
     }
 

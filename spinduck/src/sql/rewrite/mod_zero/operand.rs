@@ -446,15 +446,50 @@ fn parse_decimal(s: &str) -> Option<(String, i64)> {
     Some((m.to_string(), exp.saturating_sub(frac_part.len() as i64)))
 }
 
+/// Float 词元文本是否超出 openGauss 数值字面量词法域（十六轮④实测）：
+/// - 科学计数指数 |e| > 1000 → `invalid input syntax for type numeric`
+///   （`1.0e±1001` 拒、`1.0e±1000` 收，尾数位数不影响判定）；
+/// - 小数位（dscale）> 16383 → `value overflows numeric format`。
+///
+/// 指数超出 i64 可解析范围同样必超界。
+pub(super) fn float_token_out_of_range(s: &str) -> bool {
+    let mant = match s.find(['e', 'E']) {
+        Some(k) => {
+            let exp = &s[k + 1..];
+            match exp.parse::<i64>() {
+                Ok(e) if e.unsigned_abs() <= 1000 => &s[..k],
+                _ => return true,
+            }
+        }
+        None => s,
+    };
+    mant.rsplit_once('.').map_or(0, |(_, f)| f.len()) > 16_383
+}
+
+/// 操作数文本内是否含超出上述词法域的 Float 词元——改写层据此显式
+/// BIZ-0136（参照侧是语法/溢出错误），不静默按零值或原生路径放行。
+pub(super) fn has_out_of_range_float(text: &str) -> bool {
+    let Ok(toks) = Tokenizer::new(text).tokenize() else {
+        return false; // 词法失败交内核/上层
+    };
+    toks.iter()
+        .any(|t| matches!(&t.token, Token::Float(s) if float_token_out_of_range(s)))
+}
+
 /// `M × 10^e` 与 `coef × 10^t` 的大小比较（M 无前导零、非空）。
-/// t-e 极大时阈值远超任何实际字面量 → 直接判 Less。
+/// 阈值 `coef×10^d` 共 d+1 位数字：d ≥ M 位数时阈值必更长 → Less；
+/// 否则只在 d < M 长度时物化阈值串（d 以输入长度为界，不会失控）。
+/// 十六轮阻断③：旧实现 `d > 10_000` 无条件 Less——但 M 本身可有任意
+/// 多位尾数（`0.`+10002 个 9 `::INTEGER` 参照舍入为 1），把"缩放差
+/// 很大"误等同"值小于阈值"。
 fn cmp_scaled_int(m: &str, e: i64, coef: u8, t: i64) -> Ordering {
     let d = t.saturating_sub(e);
     if d < 0 {
         // coef×10^d < 1 ≤ M → M 更大
         return Ordering::Greater;
     }
-    if d > 10_000 {
+    if d >= m.len() as i64 {
+        // 阈值 d+1 位 > M 的 m.len() 位 → M 必小于阈值
         return Ordering::Less;
     }
     let threshold = format!("{}{}", coef, "0".repeat(d as usize));
