@@ -232,3 +232,45 @@ fn should_switch_query_term_for_table_branch_in_union() {
     .unwrap();
     assert!(u.text.contains("ORDER BY $v_x"), "{}", u.text);
 }
+
+#[test]
+fn should_keep_set_output_alias_for_parenthesized_first_branch() {
+    // 十一轮阻断 1：括号首支的集合输出别名——`((SELECT 5 AS s) UNION ALL
+    // SELECT 6 …)` 的首支查询项在 `)` 回卷时弹出、UNION 才成立；输出
+    // 别名 s 须经该成员 qid 提升，集合尾 ORDER BY s 保留列引用、
+    // LIMIT s 绑 PL 标量（旧实现 ORDER BY 被改写成 $v_s）。
+    let u = rewrite_tokens(
+        "((SELECT 5 AS s) UNION ALL SELECT 6 ORDER BY s LIMIT s)",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("ORDER BY s LIMIT $v_s"), "{}", u.text);
+}
+
+#[test]
+fn should_bind_pl_scalar_for_select_expr_same_as_output_alias() {
+    // 十一轮阻断 2：首支表达式与输出别名同名——`SELECT s AS s` 的表达式
+    // s 在集合成立前不是输出别名（成员分支体内不可见），须绑 PL 标量；
+    // `AS s` 仍是别名定义位（旧实现表达式 s 被过早保护原样保留）。
+    let u = rewrite_tokens(
+        "SELECT s AS s UNION ALL SELECT 1 ORDER BY s LIMIT s",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("SELECT $v_s AS s"), "{}", u.text);
+    assert!(u.text.contains("ORDER BY s LIMIT $v_s"), "{}", u.text);
+}
+
+#[test]
+fn should_keep_table_relation_name_in_parenthesized_table_branch() {
+    // 十一轮阻断 3：括号 `TABLE` 的关系名——`TABLE x` 的 x 是表名位置
+    // （≡ SELECT * FROM x），不得按 PL 变量绑定（旧实现产出
+    // `(TABLE $v_x)` → parser syntax error）。
+    let u = rewrite_tokens(
+        "SELECT 1 AS x UNION ALL (TABLE x) ORDER BY x",
+        &["x".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("(TABLE x)"), "{}", u.text);
+    assert!(u.text.contains("ORDER BY x"), "{}", u.text);
+}

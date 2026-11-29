@@ -30,10 +30,13 @@ pub(super) struct ParenFrame {
 /// `EXTRACT(… FROM …)`、`SUBSTRING(… FROM …)`、`TRIM(… FROM …)`、
 /// `OVERLAY(… FROM …)` 等函数语法，不是子句；括号包裹的集合兄弟分支
 /// `(VALUES(…))`/`(TABLE t)` 同属查询域（十轮阻断）。
+/// 连续 `(` 透明下钻：`((SELECT …) UNION ALL …)` 的外层括号包裹的是
+/// 整个集合表达式，首个有效词元在内层 `(` 之后（十一轮阻断 1——
+/// 外层帧不认查询域时 UNION/ORDER/LIMIT 不进作用域机，输出别名丢失）。
 pub(super) fn lparen_opens_query(tokens: &[TokenWithSpan], sql_text: &str, i: usize) -> bool {
     for t in tokens[i + 1..].iter() {
         match &t.token {
-            Token::Comment(_) | Token::Hint(_) => continue,
+            Token::Comment(_) | Token::Hint(_) | Token::LParen => continue,
             Token::Keyword(_) => {
                 let w = &sql_text[t.span.start..t.span.end];
                 return w.eq_ignore_ascii_case("SELECT")
@@ -214,6 +217,10 @@ pub(super) struct QueryScope {
     gdepth: usize,
     /// LIMIT/OFFSET/FETCH 表达式域：集合输出别名不可见
     outputs_off: bool,
+    /// `)` 回卷弹出的最内层查询项 (qid, 回卷后 gdepth)：括号首支
+    /// `(SELECT … AS s) UNION ALL …` 的 UNION 在弹栈后才出现，
+    /// 首支输出别名须经此成员 qid 提升（十一轮阻断 1）
+    closed_last: Option<(u64, usize)>,
 }
 
 impl QueryScope {
@@ -236,18 +243,23 @@ impl QueryScope {
             .any(|&q| q == 0 || self.stack.iter().any(|e| !e.ended && e.qid == q))
     }
 
-    /// 集合输出别名作用域集合在当前位置是否可见：不在
-    /// LIMIT/OFFSET/FETCH 表达式域，且不存在该集合的未完成成员项——
-    /// 成员分支体内/兄弟分支不可见；集合尾 ORDER BY（成员 body_done）
-    /// 与帧回卷后的外层上下文可见。
-    pub(super) fn output_visible(&self, sets: &BTreeSet<u64>) -> bool {
-        !self.outputs_off
-            && sets.iter().any(|id| {
-                !self
-                    .stack
-                    .iter()
-                    .any(|e| e.set == Some(*id) && !e.body_done)
-            })
+    /// 集合 id 当前是否无未完成成员项（成员分支体内/兄弟分支不可见；
+    /// 集合尾 ORDER BY（成员 body_done）与帧回卷后的外层上下文满足）。
+    /// 首支成员项自身的开放检查由调用方结合第一遍的 set→member 映射
+    /// 完成（守卫遍是流式的，UNION 之前栈内项尚未编入集合，
+    /// 见 name_guard::set_output_visible）。
+    pub(super) fn set_ready(&self, id: &u64) -> bool {
+        !self
+            .stack
+            .iter()
+            .any(|e| e.set == Some(*id) && !e.body_done)
+    }
+
+    /// 查询项 qid 当前是否在活动栈内未完成（供集合首支成员开放检查：
+    /// `SELECT s AS s` 的表达式 s 在 UNION 成立前不得按输出别名保护，
+    /// 十一轮阻断 2）。
+    pub(super) fn term_open(&self, qid: u64) -> bool {
+        self.stack.iter().any(|e| e.qid == qid && !e.body_done)
     }
 
     /// 当前括号嵌套深度（ParenFrame 记入，`)` 时回卷比对）。
@@ -267,9 +279,23 @@ impl QueryScope {
 
     /// `)` 回卷：弹出深于帧深 `gd` 的全部查询项（帧内开出的项——
     /// 包括栈深未增长的集合兄弟替换项），恢复括号深与输出抑制位。
-    pub(super) fn close_group(&mut self, gd: usize, outputs_off: bool) {
+    /// 记录最后弹出的项为候选集合首支：`(SELECT … AS s) UNION ALL …`
+    /// 的 UNION 在 `)` 之后才出现，首支输出别名靠它提升（十一轮阻断 1）。
+    pub(super) fn close_group(&mut self, gd: usize, outputs_off: bool, query_frame: bool) {
+        let mut last_qid = None;
         while self.stack.last().is_some_and(|e| e.gdepth > gd) {
-            self.stack.pop();
+            last_qid = self.stack.pop().map(|e| e.qid);
+        }
+        if let Some(qid) = last_qid {
+            self.closed_last = Some((qid, gd));
+        } else if query_frame {
+            if let Some(closed) = &mut self.closed_last {
+                // 空查询帧回卷（外层括号只包查询块不含词元）：已闭合块
+                // 随深度继续上浮，UNION 仍可在更外层把它当首支
+                if closed.1 > gd {
+                    closed.1 = gd;
+                }
+            }
         }
         self.gdepth = gd;
         self.outputs_off = outputs_off;
@@ -343,6 +369,22 @@ impl QueryScope {
         }
         if let Some(&id) = self.level_set.get(&g) {
             self.pending_set = Some(id);
+            return None;
+        }
+        // 栈空：首支可能是刚 `)` 回卷弹出的括号查询块
+        // （`(SELECT … AS s) UNION ALL …`）——以闭合项 qid 立集，
+        // 其 AS 输出别名照常提升（十一轮阻断 1）
+        if let Some((qid, gd)) = self.closed_last {
+            if gd == g {
+                self.set_seq += 1;
+                self.set_gdepth.insert(self.set_seq, g);
+                self.level_set.insert(g, self.set_seq);
+                self.pending_set = Some(self.set_seq);
+                return Some(SetFormed {
+                    set: self.set_seq,
+                    member: qid,
+                });
+            }
         }
         None
     }

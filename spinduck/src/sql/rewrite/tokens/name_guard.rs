@@ -14,6 +14,7 @@ use super::scope::{
     qualified_table_chain_end, AliasScopes, ParenFrame, QueryScope, SetOutputs,
 };
 use ogsql_parser::token::{Token, TokenWithSpan};
+use std::collections::BTreeMap;
 
 pub(super) enum GuardAction {
     /// SQL 域标识符：原样输出，不替换
@@ -27,6 +28,10 @@ pub(super) struct SqlNameGuard {
     /// 集合操作输出别名 → 集合 id 集合（首支 AS 名；集合尾 ORDER BY
     /// 与外层上下文可见，成员体/LIMIT 域不可见——十轮阻断）
     set_outputs: SetOutputs,
+    /// 集合 id → 首支成员 qid（第一遍产物）：守卫遍流式扫描时 UNION
+    /// 尚未到达、成员项 set 字段为 None，首支查询体内的输出别名不可见
+    /// 须由本映射补查（十一轮阻断 2）
+    set_members: BTreeMap<u64, u64>,
     in_from: bool,
     expect_table: bool,
     alias_armed: bool,
@@ -50,6 +55,7 @@ impl SqlNameGuard {
         Self {
             aliases: names.aliases,
             set_outputs: names.set_outputs,
+            set_members: names.set_members,
             in_from: false,
             expect_table: false,
             alias_armed: false,
@@ -74,13 +80,24 @@ impl SqlNameGuard {
     }
 
     /// 集合输出别名在当前位置是否可见：不在 LIMIT/OFFSET/FETCH 表达式
-    /// 域，且无该集合的未完成成员项（成员分支体内/兄弟分支不可见；
-    /// 集合尾 ORDER BY 与 `)` 回卷后的外层上下文可见）。
+    /// 域，无该集合的未完成成员项（成员分支体内/兄弟分支不可见；
+    /// 集合尾 ORDER BY 与 `)` 回卷后的外层上下文可见），且首支成员
+    /// 查询项不在活动栈内——`SELECT s AS s` 的表达式 s 在 UNION 成立
+    /// 前不得按输出列名保护（十一轮阻断 2）。
     fn set_output_visible(&self, lower: &str) -> bool {
         let Some(sets) = self.set_outputs.get(lower) else {
             return false;
         };
-        self.scope.output_visible(sets)
+        if self.scope.outputs_off() {
+            return false;
+        }
+        sets.iter().any(|id| {
+            let member_open = self
+                .set_members
+                .get(id)
+                .is_some_and(|&m| self.scope.term_open(m));
+            !member_open && self.scope.set_ready(id)
+        })
     }
 
     /// 每词元喂一次；返回处置动作。
@@ -236,6 +253,13 @@ impl SqlNameGuard {
                 self.expect_table = false;
                 self.alias_armed = false;
             }
+            // `TABLE name`（TABLE 语句/集合分支）：name 是关系名位置，
+            // 位置保护不得按 PL 变量绑定（十一轮阻断 3）
+            "TABLE" if in_query => {
+                self.expect_table = true;
+                self.alias_armed = false;
+                self.into_armed = false;
+            }
             _ => {
                 self.into_armed = false;
                 self.alias_armed = false;
@@ -320,7 +344,7 @@ impl SqlNameGuard {
     /// `)` 分支：弹帧回卷 FROM 状态与作用域栈深（帧内查询项全部弹出）。
     fn feed_rparen(&mut self) {
         if let Some(f) = self.paren_q.pop() {
-            self.scope.close_group(f.gdepth, f.outputs_off);
+            self.scope.close_group(f.gdepth, f.outputs_off, f.query);
             self.in_from = f.in_from;
             self.expect_table = f.expect_table;
             self.alias_armed = f.alias_armed;

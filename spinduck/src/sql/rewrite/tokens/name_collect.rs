@@ -27,6 +27,10 @@ pub(super) struct CollectedNames {
     pub(super) aliases: AliasScopes,
     /// 集合输出别名 → 集合 id 集合（SetOutputs）
     pub(super) set_outputs: SetOutputs,
+    /// 集合 id → 首支成员查询项 qid：守卫遍流式扫描时 UNION 尚未
+    /// 到达、成员项未编入集合，输出别名在首支查询体内的可见性
+    /// 须由本映射补查（十一轮阻断 2）
+    pub(super) set_members: BTreeMap<u64, u64>,
 }
 
 /// 第一遍扫描状态：FROM/别名位 + 括号帧栈 + 查询块作用域机 + 输出别名。
@@ -35,6 +39,8 @@ struct CollectState {
     names: AliasScopes,
     /// 集合输出别名（集合成立时从 term_outputs 提升）
     set_outputs: SetOutputs,
+    /// 集合 id → 首支成员 qid（随 SetFormed 记录，供守卫遍查首支开放）
+    set_members: BTreeMap<u64, u64>,
     /// 各查询项的 AS 输出别名候选（qid → 名字列表；只在集合成立时提升）
     term_outputs: BTreeMap<u64, Vec<String>>,
     /// AS 窗口：下一有效词元为 Ident/QuotedIdent 时登记输出别名候选
@@ -136,13 +142,21 @@ impl CollectState {
             // `FROM t AS x`：AS 不打断别名位（x 仍按别名登记）；
             // 非 FROM 域的 AS arm 输出别名窗口（select 列表 AS 名）
             "AS" => self.output_as = !self.in_from,
+            // `TABLE name`（TABLE 语句/集合分支）：name 是关系名位置，
+            // 与 FROM 表名同口径整链消费、不登记别名（十一轮阻断 3）
+            "TABLE" if self.paren_q.last().map(|f| f.query).unwrap_or(true) => {
+                self.expect_table = true;
+                self.alias_armed = false;
+            }
             _ => self.alias_armed = false,
         }
     }
 
     /// 集合成立：首支成员项的 AS 输出别名候选提升为集合输出别名
-    /// （输出名只取首支——后续分支的 AS 名不是集合列名）。
+    /// （输出名只取首支——后续分支的 AS 名不是集合列名）；同时记录
+    /// 集合→首支成员映射供守卫遍判定首支查询体内的输出别名不可见。
     fn promote_set_outputs(&mut self, formed: &SetFormed) {
+        self.set_members.insert(formed.set, formed.member);
         let Some(names) = self.term_outputs.remove(&formed.member) else {
             return;
         };
@@ -204,7 +218,7 @@ impl CollectState {
     /// `)`：弹帧回卷 FROM 状态与作用域深度（帧内查询项全部弹出）。
     fn feed_rparen(&mut self) {
         if let Some(f) = self.paren_q.pop() {
-            self.scope.close_group(f.gdepth, f.outputs_off);
+            self.scope.close_group(f.gdepth, f.outputs_off, f.query);
             self.in_from = f.in_from;
             self.expect_table = f.expect_table;
             self.alias_armed = f.alias_armed;
@@ -221,5 +235,6 @@ pub(super) fn collect_sql_names(sql_text: &str, tokens: &[TokenWithSpan]) -> Col
     CollectedNames {
         aliases: st.names,
         set_outputs: st.set_outputs,
+        set_members: st.set_members,
     }
 }

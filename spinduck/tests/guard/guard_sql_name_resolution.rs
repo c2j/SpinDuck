@@ -523,10 +523,10 @@ fn should_bind_pl_scalar_in_union_outer_limit() {
     );
 }
 
-/// 注：括号 VALUES 兄弟分支的名字解析守护在 rewrite_tokens 单元层
-/// （transform_tests::should_open_query_frame_for_parenthesized_values_branch）——
-/// `… UNION ALL (VALUES(s))` 语句形态整体被 M2 编译器 ENG-0022 挡住
-/// （gap report 已登记），端到端不可达。
+// 注：括号 VALUES 兄弟分支的名字解析在 rewrite_tokens 单元层另有守护
+// （transform_tests::should_open_query_frame_for_parenthesized_values_branch）；
+// 语句形态 `… UNION ALL (VALUES(s))` 曾被 M2 编译器 ENG-0022 挡住
+// （gap report 已登记），函数内括号形态现已可端到端执行。
 
 /// 十轮阻断 2：集合操作输出别名作用域——首支 `AS s` 是集合结果列名，
 /// 集合尾 ORDER BY s 保留（输出列引用），LIMIT s 绑 PL 标量
@@ -549,5 +549,80 @@ fn should_keep_set_output_alias_in_union_order_by() {
         rows_text(&eng, "SELECT v FROM result_so ORDER BY v"),
         vec!["5", "9"],
         "ORDER BY s 按集合输出列名解析，LIMIT s 按 PL 标量绑定"
+    );
+}
+
+/// 十一轮阻断 1：括号首支的集合输出别名——`((SELECT 5 AS s) UNION ALL
+/// SELECT 6 ORDER BY s LIMIT s)` 的首支查询项在 `)` 回卷时被弹出，
+/// UNION 才成立；输出别名 s 须仍提升到集合，ORDER BY s 保留列引用、
+/// LIMIT s 绑 PL 标量（修复前 ORDER BY 被改写成 $v_s → DuckDB 拒参数
+/// 进 ORDER BY；openGauss A 返回 11）。
+#[test]
+fn should_keep_set_output_alias_for_parenthesized_first_branch() {
+    let ddl = ["CREATE TABLE result_ps(v INTEGER)"];
+    let sql = "CREATE OR REPLACE PROCEDURE prc_ps(s IN NUMBER) IS \
+        BEGIN \
+        DELETE FROM result_ps; COMMIT; \
+        FOR r IN ((SELECT 5 AS s) UNION ALL SELECT 6 ORDER BY s LIMIT s) LOOP \
+          INSERT INTO result_ps(v) VALUES (r.s); \
+        END LOOP; \
+        COMMIT; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    eng.call("prc_ps", &[SpinValue::Int(1)]).unwrap();
+    assert_eq!(
+        rows_text(&eng, "SELECT v FROM result_ps ORDER BY v"),
+        vec!["5"],
+        "括号首支 AS s 提升为集合输出别名：ORDER BY s 保留、LIMIT s 绑 PL 标量 1"
+    );
+}
+
+/// 十一轮阻断 2：首支表达式与输出别名同名——`SELECT s AS s` 的表达式
+/// s 在集合成立前不是输出别名（成员分支体内不可见），须绑 PL 标量；
+/// `AS s` 仍是别名定义位。修复前表达式 s 被过早保护 → DuckDB 报
+/// "cannot be referenced before it is defined"（openGauss A 返回 6）。
+#[test]
+fn should_bind_pl_scalar_for_select_expr_same_as_output_alias() {
+    let ddl = ["CREATE TABLE result_sa(v INTEGER)"];
+    let sql = "CREATE OR REPLACE PROCEDURE prc_sa(s IN NUMBER) IS \
+        BEGIN \
+        DELETE FROM result_sa; COMMIT; \
+        INSERT INTO result_sa(v) \
+          SELECT s AS s UNION ALL SELECT 1 ORDER BY s LIMIT s; \
+        COMMIT; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    eng.call("prc_sa", &[SpinValue::Int(7)]).unwrap();
+    assert_eq!(
+        rows_text(&eng, "SELECT v FROM result_sa ORDER BY v"),
+        vec!["1", "7"],
+        "表达式 s 绑 PL 标量 7（AS s 保护），ORDER BY s 按输出列名、LIMIT s 绑 7"
+    );
+}
+
+/// 十一轮阻断 3：括号 `TABLE` 的关系名——`TABLE x` 的 x 是表名位置
+/// （≡ SELECT * FROM x），不得按 PL 变量绑定；修复前产出 `(TABLE $v_x)`
+/// → parser syntax error（openGauss A 返回 1、7）。
+#[test]
+fn should_keep_table_relation_name_in_parenthesized_table_branch() {
+    let ddl = [
+        "CREATE TABLE x(a INTEGER)",
+        "CREATE TABLE result_tb(v INTEGER)",
+        "INSERT INTO x VALUES (7)",
+    ];
+    let sql = "CREATE OR REPLACE PROCEDURE prc_tb(x IN NUMBER) IS \
+        BEGIN \
+        DELETE FROM result_tb; COMMIT; \
+        FOR r IN (SELECT 1 AS x UNION ALL (TABLE x) ORDER BY x) LOOP \
+          INSERT INTO result_tb(v) VALUES (r.x); \
+        END LOOP; \
+        COMMIT; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    eng.call("prc_tb", &[SpinValue::Int(99)]).unwrap();
+    assert_eq!(
+        rows_text(&eng, "SELECT v FROM result_tb ORDER BY v"),
+        vec!["1", "7"],
+        "(TABLE x) 的 x 按表名保护（PL 变量 x=99 不参与），ORDER BY x 按输出列名"
     );
 }

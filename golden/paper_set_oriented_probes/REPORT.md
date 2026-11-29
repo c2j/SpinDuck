@@ -1,6 +1,7 @@
 # 论文探针差距报告
 
-> 被测：`spinduck 0.4.0`，分支 `fix/infix-mod-reject`（PR #69：中缀 MOD 显式拒绝 + % 取余零模守卫），2026-11-30 复跑（head 7645eea，干净树）。
+> 被测：`spinduck 0.4.0`，分支 `fix/sql-name-resolution-and-date-bind`（#70；权威 head/dirty 值见
+> `reports/run_env.txt`——2026-11-29 复跑为 `6569315`、`spinduck/src` 无未提交改动）。
 > 复现：`bash run_probes.sh`（约 3 分钟）；原始产物在 `reports/`，汇总数字在 `reports/summary.txt`。
 > 面向决策的汇总版（含逐篇论文的可行性与价值评估）：`docs/performance-optimization/docs/spinduck-set-oriented-gap-report.md`。
 > 口径见 [README.md](README.md)——**等价性基准是 Off 自己**，没有 GaussDB 参照侧；Off 本身对不对另看参照列与期望列。
@@ -9,20 +10,20 @@
 
 1. **解析层不是差距。** 公开基准 SQL-ProcBench 的 79 个 PL/SQL 文件，71 个能被 SpinDuck 编译
    （存过 44/45、标量 UDF 21/21、触发器 6/6）。
-2. **集合化这一层，论文与基准的案例 0 个可转换。** 79 个探针里 batch-atomic 下 `Converted` 6 个，
-   全是定标探针和仓库自己的测试夹具；`compile --admit` 的总账是 main `targets=58 converted=6`、
+2. **集合化这一层，论文与基准的案例 0 个可转换。** 80 个探针里 batch-atomic 下 `Converted` 6 个，
+   全是定标探针和仓库自己的测试夹具；`compile --admit` 的总账是 main `targets=57 converted=6`、
    tpch `targets=14 converted=0`。strict 模式下两个工程都是 0。
-3. **只要 Off 能跑通，集合化（含回退）就没有出现结果不一致。** 78 个例程探针里 64 个逐值相等，
+3. **只要 Off 能跑通，集合化（含回退）就没有出现结果不一致。** 78 个例程探针里 70 个逐值相等，
    其余是 Off 自身报错、两种模式退出码一致（含中缀 MOD 4 例——2026-11-28 起编译期显式拒绝）。
-4. **论文案例带来了一份不依赖 Off 自身的参照，于是第一次能评价 Off 对不对。** 10 个带参照的探针
-   全部一致（其中 3 个的参照是**论文作者写的 SQL**，另有 1 个是论文给出的改写结果，其余 6 个是我
+4. **论文案例带来了一份不依赖 Off 自身的参照，于是第一次能评价 Off 对不对。** 11 个带参照的探针
+   全部一致（其中 3 个的参照是**论文作者写的 SQL**，另有 1 个是论文给出的改写结果，其余 7 个是我
    手写的等价 SQL）——除法语义修复后，`G.savings` 的占比也从 3.14 对齐到 3.135917。手写期望里
    的中缀 `MOD`（原静默 NULL / 无返回值）2026-11-28 起改为**编译期显式拒绝**（BIZ-0126），
    与参照「语法错误」对齐；`%` 取余按参照实测支持（X4.pct：`7 % 3` = 1）。
-5. **论文案例还暴露出 5 处新的引擎缺口**（§5）：表别名被当成循环记录变量、DATE 型变量绑定进 SQL 后
-   变成 `Date32(n)` 文本、PL 表达式里的类型转换不支持、带 OUT 参数的过程不能在区域里调用。
-   加上上一轮的 8 处（其中除法 4 处、中缀 MOD 3 处已转显式拒绝/修复，`DUAL` 一条经参照核实不是
-   缺口），引擎侧未修缺口一共 6 处。
+5. **论文案例暴露的引擎缺口大部分已经修复**（§5）：名字解析的位置保护与别名作用域、DATE 绑定
+   ISO 序列化已于 2026-11-29 落地（§5.2 四项、§5.3 第 1 条转已修复）；当前未修引擎缺口 1 处
+   （PL 表达式类型转换，§5.3 第 2 条）+ 计划面 6 项（§5.4）。加上上一轮的 8 处（其中除法 4 处、
+   中缀 MOD 3 处已转显式拒绝/修复，`DUAL` 一条经参照核实不是缺口），引擎侧未修缺口合计 1 处。
 6. **可转换形状的边界没有变化**（§2）：INSERT 必须套在跳行异常块里；不能有 NULL 字面量；
    循环内 IF 赋值只在夹具那一种组合下被接受；标量 FETCH、跨迭代累计、嵌套游标、每行 UPDATE、
    循环里逐行调函数各自单独致命。
@@ -82,9 +83,9 @@ batch-atomic 下的判定。「参照」「期望」两列评价的是 Off，不
 | G.service.fn / G.service | `service_level`：聚合 + IF/ELSIF，无循环；驱动逐客户调用 | OK | UnsupportedControlFlow / UnresolvedFnSite | **参照 = 论文 SQL，一致**（300 行） |
 | G.ship | `preferred_shipmode`：三次聚合 + 三路 IF/ELSIF | OK | UnresolvedFnSite | **参照 = 论文 SQL，一致**（300 行） |
 | G.global.fn / G.global | `long_distance`：数组遍历改游标循环 + 提前 RETURN | OK | UnsupportedControlFlow / UnresolvedFnSite | 参照（手写），一致；期望 PASS |
-| G.late | `order_kept_waiting`（TPC-H Q21）：**忠实驱动**，内层游标的表别名与记录名都叫 `s` | **ERR** `ENG-0044 bind record s undefined` | — | 表别名被当成记录变量（§5.2 第 4 条） |
+| G.late | `order_kept_waiting`（TPC-H Q21）：**忠实驱动**，内层游标的表别名与记录名都叫 `s` | OK | UnsupportedControlFlow | —（800 行；名字解析修复前 `ENG-0044`，§5.2 第 4 条已修复） |
 | G.late.b | 同上，只把记录名 `s` 改成 `sup` | OK | UnsupportedControlFlow | 参照（手写），一致（800 行） |
-| G.margin.fn | `goto_margin`：**忠实版**，推进查询里绑定 DATE 变量 | **ERR** `KERNEL-0010 invalid date field format: "Date32(8058)"` | — | DATE 变量绑定（§5.3 第 1 条） |
+| G.margin.fn | `goto_margin`：**忠实版**，推进查询里绑定 DATE 变量 | OK | UnsupportedControlFlow | —（DATE 绑定已修复，§5.3 第 1 条） |
 | G.margin | `goto_margin_r`：WHILE + 键集翻页 + 运行最值，只改日期比较的写法 | OK | UnsupportedCall（带 OUT 参数的过程） | 参照（手写），一致（100 行） |
 | G.savings | `goto_savings`：计数 FOR + 每轮三次查表 + 累加 | OK | UnsupportedCall | **参照（手写），一致**（3.135917；除法修复前是 3.14，§5.1） |
 
@@ -106,7 +107,7 @@ batch-atomic 下的判定。「参照」「期望」两列评价的是 Off，不
 | 探针 | 案例 | Off | 集合化 | 参照 / 期望 |
 |---|---|---|---|---|
 | C1.fn / C1.drv | 两篇论文共用的 `getManufact`（仅改参数名的版本）及驱动 | OK | UnsupportedControlFlow / UnresolvedFnSite | — |
-| PR.hoist | 算法 4 的场景：UDF 出现在 `INSERT … SELECT` 的 WHERE 里 | **ERR** `invalid date field format: "Date32(8063)"` | — | UDF 的 DATE 实参（§5.3 第 1 条） |
+| PR.hoist | 算法 4 的场景：UDF 出现在 `INSERT … SELECT` 的 WHERE 里 | OK | UnsupportedControlFlow | 参照（手写），一致（DATE 实参经物化表传入已修复，§5.3 第 1 条） |
 
 ### 3.4 Aggify（SIGMOD 2020）
 
@@ -138,11 +139,11 @@ batch-atomic 下的判定。「参照」「期望」两列评价的是 Off，不
 
 | 探针 | 例程 | Off | 集合化 |
 |---|---|---|---|
-| C0.fn / D0.fn | `sudf_20b` / `sudf_8` **逐字** | **ERR**（名字解析，§5.2） | — |
+| C0.fn / D0.fn | `sudf_20b` / `sudf_8` **逐字** | OK（名字解析已修复，§5.2） | UnsupportedControlFlow |
 | D3 | `proc62` 逐字 | **ERR**（`dbms_sql.return_result` 缺件） | — |
 | D1.fn / D2.drv / D5.fn | 仅改列别名 / 仅改游标源 / 逐字 | OK | UnsupportedControlFlow |
 
-拒因分布（batch-atomic，70 个 Skipped）：`UnsupportedControlFlow` 45、`UnresolvedFnSite` 10、
+拒因分布（batch-atomic，72 个 Skipped）：`UnsupportedControlFlow` 47、`UnresolvedFnSite` 10、
 `UnsupportedWrite` 6、无判定行 4、`UnprovenWriteCompleteness` 3、`UnsupportedCall` 2。
 
 ## 4. 解析层：SQL-ProcBench 整体体检
@@ -159,13 +160,16 @@ batch-atomic 下的判定。「参照」「期望」两列评价的是 Off，不
 解析过了不等于能跑：45 个存过里 21 个用 `SYS_REFCURSOR` + `dbms_sql.return_result` 返回结果集，
 后者目前是未支持例程，缺件即红。
 
-## 5. 引擎侧缺口（未修 6 处；除法 4 处 + 中缀 MOD 3 处已于 2026-11-28 修复/显式拒绝）
+## 5. 引擎侧缺口（未修 1 处 + 计划面 6 项；除法 4 处 + 中缀 MOD 3 处已于 2026-11-28 修复/显式拒绝，名字解析 4 项 + DATE 绑定已于 2026-11-29 修复）
 
 每条都有入库证据（`reports/evidence/`、`reports/compile_*.log`）。上一轮报告里的 8 处是第 5.2 节的
 前三条加 5.4 节；其余由本轮的论文案例暴露。§5.1 的除法 4 处已修复并纳入守护测试
 （`tests/guard/guard_runtime_division_gaussdb.rs`）；中缀 MOD 3 处已转编译期显式拒绝（BIZ-0126，
 `tests/guard/guard_pl_mod_reject.rs`）；`DUAL` 一条经参照实例核实**不是缺口**
 （GaussDB A 模式同样没有 `DUAL`，只有 `sys_dummy`），已从清单移除。
+§5.2 的名字解析 4 项与 §5.3 第 1 条 DATE 绑定已于 2026-11-29 修复
+（V60：SQL 域名字位置保护 + 别名查询块作用域 + DATE ISO 绑定，
+`tests/guard/guard_sql_name_resolution.rs` 21 例）。
 
 ### 5.1 求值层：PL 除法与中缀 MOD 已对齐参照（2026-11-28）
 
@@ -204,31 +208,41 @@ PL 无异常；`7 % NULL` = NULL），本仓此前对 PL 表达式里的 `%` 报
 `[patterns] mod_zero_returns_dividend` 改写 `CASE WHEN b = 0 THEN a ELSE a % b END`
 （静态语句与 PL FuncCall prepared 同口径；X4.pct / X4.pct0：PASS）。
 
-### 5.2 名字解析：没区分 SQL 标识符的位置
+### 5.2 名字解析：SQL 标识符位置保护（2026-11-29 已全部修复，十一轮三边界同轮补齐）
 
-| # | 现象 | 证据 |
-|---|---|---|
-| 1 | 参数名与表名同名时，FROM 里的表被替换成变量（`from item` → `FROM $v_item`） | 基准 `sudf_20b` 逐字（C0）；只改参数名即通过（C1） |
-| 2 | SELECT 别名与局部变量同名时，别名被替换成变量（`AS cnt` → `AS $v_cnt`） | 基准 `sudf_8` 逐字（D0）；只改别名即通过（D1） |
-| 3 | INSERT 列清单里的列名被同名循环变量替换（`result_seq(i, sq)` → `( $v_i , sq )`） | X2 |
-| 4 | **表别名被当成同名的循环记录变量**（`supplier s` 与 `FOR s IN …`） | G.late：运行期 `ENG-0044`；体检期可见 `FROM supplier AS $v_s` |
+| # | 现象（修复前） | 修复前证据 | 修复后 |
+|---|---|---|---|
+| 1 | 参数名与表名同名时，FROM 里的表被替换成变量（`from item` → `FROM $v_item`） | 基准 `sudf_20b` 逐字（C0）；只改参数名即通过（C1） | **OK**（C0.fn：EQ；`main.item item` 限定名链别名守护） |
+| 2 | SELECT 别名与局部变量同名时，别名被替换成变量（`AS cnt` → `AS $v_cnt`） | 基准 `sudf_8` 逐字（D0）；只改别名即通过（D1） | **OK**（D0.fn：EQ） |
+| 3 | INSERT 列清单里的列名被同名循环变量替换（`result_seq(i, sq)` → `( $v_i , sq )`） | X2 | **OK**（X2：EQ） |
+| 4 | **表别名被当成同名的循环记录变量**（`supplier s` 与 `FOR s IN …`） | G.late：运行期 `ENG-0044`；体检期可见 `FROM supplier AS $v_s` | **OK**（G.late：EQ；别名按查询块作用域，内层定义不外泄） |
+
+修复口径（V60）：表别名按**查询项（term）作用域**记录可见范围——定义项 + 嵌套祖先
+可见，UNION/MINUS/INTERSECT/EXCEPT 兄弟分支、CTE 体、VALUES/TABLE 分支互不可见；
+LIMIT/OFFSET/FETCH 终止子句结束末位查询项；FROM/JOIN/UPDATE/INTO 表名按完整限定名链
+`name(.name)*` 扫描后才武装别名位；`AS` 单 Ident 窗口、INSERT 列清单括号域、
+括号帧栈区分查询域/表达式域（连续 `(` 透明下钻，`((SELECT …) UNION ALL …)` 外层帧
+同认查询域）；`)` 回卷弹出的括号首支查询项登记为候选集合首支，UNION 成立时照常
+提升其 AS 输出别名；集合→首支成员映射由第一遍带入守卫遍，`SELECT s AS s` 的表达式
+s 在 UNION 成立前不按输出列名保护；`TABLE name` 的 name 按关系名位置保护。
+守护 `tests/guard/guard_sql_name_resolution.rs` 21 例。
 
 ### 5.3 类型与绑定
 
-| # | 现象 | 证据 |
+| # | 现象 | 状态 |
 |---|---|---|
-| 1 | **DATE 型变量绑定进 SQL 后变成 `Date32(n)` 文本**，内核报 `invalid date field format` | G.margin.fn；PR.hoist（UDF 的 DATE 实参经物化表传入时同样触发） |
-| 2 | PL 表达式里的类型转换不支持（`CAST(变量 AS DATE)`），`ENG-0026` | FR.d |
+| 1 | ~~DATE 型变量绑定进 SQL 后变成 `Date32(n)` 文本~~，内核报 `invalid date field format` | **已修复（2026-11-29）**：fetch 侧 `Date32` → ISO `YYYY-MM-DD`（Hinnant civil_from_days），绑定回内核走文本→DATE 隐式转换；G.margin.fn / PR.hoist 均 OK（PR.hoist oracle EQ；G.margin.fn oracle 列 n/a，matrix 口径）（V60） |
+| 2 | PL 表达式里的类型转换不支持（`CAST(变量 AS DATE)`），`ENG-0026` | **未修**：FR.d 仍 ERR（`reports/evidence/tpch/FR.d.txt`、`compile_fail.txt` 的 `f11_froid_tpch_dates.sql`） |
 
 ### 5.4 计划面与伪表
 
 | # | 现象 | 证据 |
 |---|---|---|
 | 1 | SQL 里的裸名函数调用对注册顺序敏感；`--plan` 把入口文件排在最前 | X1.plan 失败，X1.ord（同一例程，被调方文件在前）成功 |
-| 2 | 项目态体检拒绝同文件内函数的 SQL 调用 | `p0_staircase.sql`、`a0_xfile_call.sql`、`g01_goto_tpch.sql`、`x3_dual.sql`；仓库自己的 `case_split_agg` 同样 |
+| 2 | 项目态体检拒绝同文件内函数的 SQL 调用 | `p0_staircase.sql`、`a0_xfile_call.sql`、`x3_dual.sql`（`compile_fail.txt`；`g01_goto_tpch.sql` 现已编译通过，不在失败清单） |
 | 3 | `dbms_sql.return_result` 未支持 | D3 |
 | 4 | `spinduck query` 不注册例程，SQL 里调 UDF 报函数不存在 | B1.q、D5.q |
-| 5 | 记录变量声明在游标之前时，`c%ROWTYPE` 被当成缺件 | T0.rf；语料写法（游标在前）无此问题 |
+| 5 | 记录变量声明在游标之前时，`c%ROWTYPE` 被当成缺件 | T0.rf；语料写法（游标在前）无此问题。**2026-11-29 复跑：运行探针已过**（T0.rf off=OK、ba=Converted、EQ），但 `compile --dir` 计划闭包仍报 `MISS prc_stair_t0rf`（`compile_fail.txt`）——编译期缺件口径未变 |
 | 6 | **带 OUT 参数的过程不能在区域里调用** | G.margin、G.savings：`UnsupportedCall` |
 
 > 上一版把「`DUAL` 不被当内建表」列为缺口：经参照实例核实（2026-11-28，openGauss 5.0.0），
@@ -256,7 +270,7 @@ PL 无异常；`7 % NULL` = NULL），本仓此前对 PL 表达式里的 `%` 报
 - ~~没有 GaussDB 参照侧~~ 已部分补上：§5.1 的除法取值已在参照实例（openGauss 5.0.0 容器）实测
   并对齐（2026-11-28），守护测试锁的是实测值；§5 其余条目的“应该怎样”仍是按 PL/SQL 通常规则讲的，
   未逐条真机对照。
-- 参照列只覆盖 10 个探针，其中 6 个的参照是我手写的 SQL（可能写错——`margin` 的参照我就写错过一次，
+- 参照列只覆盖 11 个探针，其中 7 个的参照是我手写的 SQL（可能写错——`margin` 的参照我就写错过一次，
   修正后与 Off 一致）。
 - Aggify 图 1、图 2 是按正文重构的（arXiv 版里代码是位图）。
 - `UnsupportedControlFlow` 只给出第一道门的拒因；论文案例过了第一道门之后还会撞上什么，没有逐个追。
