@@ -6376,3 +6376,35 @@ fold 与 ast.rs MOD 分支同口径分流：
   mod_reject.rs` 35 例（+2 e2e：`mod(x,2)::DOUBLE PRECISION % 0`
   混合链、非法 typemod 三例显式拒绝）。红→绿实测：修复前非法
   typemod 被静默分类。
+
+### 十一轮复审阻断：typemod 剩余 3 格——安全路径总检 + 全族表（修复 `20aeeaa`）
+
+- **根因**：九轮修复只覆盖 `literal_class`（unsafe/spec 分流前的
+  cast 后零性分类）——安全操作数（`7 % 1::BIGINT(10)` 两侧皆安全）
+  不经该函数，非法 typemod 原样嵌进 `(SELECT a, b)` 绑定形态；
+  DuckDB 对多数 typemod 不校验直接静默接受，与 openGauss 语法错误
+  分歧。
+- **修复**：`typemod_legal` 补全类型族表（DECIMAL/NUMERIC/DEC
+  `(p[,s])`、FLOAT `(p)`、字符族 `(n≥1)`、时间族 `(p∈0..=6)`、
+  BIT/VARBIT `(n≥1)` 收参；整数族/DOUBLE PRECISION/REAL/TEXT/DATE
+  等一律不收参数组；`Some(空 vec)`——空组/非整数参数/重复参数组
+  毒化——全族非法）；新增 `typemod_legal_in_text`，`operand_of`
+  对**全部** `%`/`mod()` 操作数做 `::type[(…)]` 总检，非法 →
+  BIZ-0136（先于 unsafe/safe 分流，含被除数侧）。
+- **分层拒绝口径（e2e 实测）**：语法级非法形态（`::DOUBLE
+  PRECISION(10)` 参数组、`T(p)(q)` 重复组）在动态 SQL 通道被
+  ogsql 解析门先拒（BIZ-0061）；语法合法但 openGauss 非法
+  （`::BIGINT(10)` 整型族不收 typemod）解析通过 → 改写层
+  BIZ-0136。
+- **上游限制登记（AGENTS §1 只记录不动手）**：PL 静态通道两种
+  形态在改写层不可达——`::DOUBLE PRECISION(10)` 与 `T(p)(q)` 被
+  ogsql PL 解析截断 `sql_text`（止于非法 `(`，parse error 容忍
+  注册）；SELECT INTO 通道被 `SqlFormatter` 有损规整（参数组丢弃，
+  `DECIMAL(3,1)(3,1)` → `NUMERIC(3, 1)`）。同族既有登记：PL 表达式
+  通道 `::` cast → ENG-0026。
+- 守护：`mod_zero` 单测 48（+1：安全路径非法 typemod 九格 →
+  BIZ-0136 + 合法 typemod 三格不误伤 + literal_class 毒化组
+  →Other）；`guard_pl_mod_reject.rs` 37 例（+2 e2e：SELECT INTO
+  `1::BIGINT(10)`/`1::INT(4)` → BIZ-0136；EXECUTE IMMEDIATE
+  分层口径 BIZ-0061×2 + BIZ-0136×1）。红→绿实测：修复前安全
+  路径产物 `(SELECT x, 1::BIGINT(10))` 原样嵌入绑定形态。
