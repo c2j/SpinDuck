@@ -9,11 +9,11 @@
 
 use super::scope::{
     from_is_distinct_operator, lparen_opens_query, qualified_table_chain_end, AliasScopes,
-    ParenFrame,
+    ParenFrame, QueryScope,
 };
 use ogsql_parser::token::{Token, TokenWithSpan};
 
-/// 第一遍扫描状态：FROM/别名位 + 括号帧栈 + 查询块作用域栈。
+/// 第一遍扫描状态：FROM/别名位 + 括号帧栈 + 查询块作用域机。
 #[derive(Default)]
 struct CollectState {
     names: AliasScopes,
@@ -21,11 +21,11 @@ struct CollectState {
     expect_table: bool,
     alias_armed: bool,
     /// 括号帧栈：query=true 的组内 FROM 算子句；false=表达式括号（函数语法
-    /// FROM 不算）。帧携带进入前的 FROM 状态，`)` 时回卷（见 ParenFrame）
+    /// FROM 不算）。帧携带进入前的 FROM 状态与作用域栈深，`)` 时回卷
+    /// （见 ParenFrame）
     paren_q: Vec<ParenFrame>,
-    /// 查询帧作用域栈：栈顶 = 当前最内层查询块；别名可见范围 = {0} ∪ 栈
-    query_stack: Vec<u64>,
-    next_qid: u64,
+    /// 查询项作用域机：SELECT/WITH 开项、UNION 兄弟待决、帧深回卷
+    scope: QueryScope,
 }
 
 impl CollectState {
@@ -62,6 +62,11 @@ impl CollectState {
     }
 
     fn feed_keyword(&mut self, sql_text: &str, tokens: &[TokenWithSpan], i: usize, word: &str) {
+        // 查询级关键字先处置作用域机（SELECT/WITH 开项、UNION 兄弟待决），
+        // 再走 FROM/子句状态迁移——两遍必须同口径才能对齐 qid 序列
+        if self.paren_q.last().map(|f| f.query).unwrap_or(true) {
+            self.scope.on_keyword(word);
+        }
         match word {
             "FROM" => {
                 // 只认查询子句 FROM：DISTINCT FROM 运算符与表达式括号域内
@@ -80,7 +85,8 @@ impl CollectState {
                 self.alias_armed = false;
             }
             "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "UNION" | "MINUS"
-            | "INTERSECT" | "SET" | "VALUES" | "SELECT" | "CONNECT" | "START" | "RETURNING" => {
+            | "INTERSECT" | "EXCEPT" | "SET" | "VALUES" | "SELECT" | "CONNECT" | "START"
+            | "RETURNING" => {
                 self.in_from = false;
                 self.expect_table = false;
                 self.alias_armed = false;
@@ -99,9 +105,9 @@ impl CollectState {
     /// （限定名链整链跳过，别名位在链尾）。
     fn feed_ident(&mut self, tokens: &[TokenWithSpan], i: usize, word: &str) -> usize {
         if self.alias_armed && self.in_from {
-            // 表别名定义：按所在查询块记录作用域（限定前缀在 select
+            // 表别名定义：按所在查询项记录作用域（限定前缀在 select
             // 列表先于 FROM 出现，故必须先收集后替换）
-            let scope = self.query_stack.last().copied().unwrap_or(0);
+            let scope = self.scope.current();
             self.names
                 .entry(word.to_ascii_lowercase())
                 .or_default()
@@ -129,16 +135,11 @@ impl CollectState {
             self.alias_armed = self.in_from;
         }
         let query = lparen_opens_query(tokens, sql_text, i);
-        let qid = if query {
-            self.next_qid += 1;
-            self.query_stack.push(self.next_qid);
-            self.next_qid
-        } else {
-            0
-        };
+        // `(` 查询帧本身不压作用域栈：帧内 SELECT/WITH 各自开查询项，
+        // `)` 按 qdepth 截断回卷（UNION 兄弟替换/pop 语义见 QueryScope）
         self.paren_q.push(ParenFrame {
             query,
-            qid,
+            qdepth: self.scope.depth(),
             in_from: self.in_from,
             expect_table: self.expect_table,
             alias_armed: self.alias_armed,
@@ -148,12 +149,10 @@ impl CollectState {
         self.alias_armed = false;
     }
 
-    /// `)`：弹帧回卷 FROM 状态；查询帧同步弹作用域栈。
+    /// `)`：弹帧回卷 FROM 状态与作用域栈深（帧内查询项全部弹出）。
     fn feed_rparen(&mut self) {
         if let Some(f) = self.paren_q.pop() {
-            if f.qid != 0 {
-                self.query_stack.pop();
-            }
+            self.scope.truncate(f.qdepth);
             self.in_from = f.in_from;
             self.expect_table = f.expect_table;
             self.alias_armed = f.alias_armed;

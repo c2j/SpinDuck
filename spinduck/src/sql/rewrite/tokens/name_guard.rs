@@ -10,7 +10,7 @@
 
 use super::scope::{
     from_is_distinct_operator, lparen_opens_query, next_is_into_col_paren,
-    qualified_table_chain_end, AliasScopes, ParenFrame,
+    qualified_table_chain_end, AliasScopes, ParenFrame, QueryScope,
 };
 use ogsql_parser::token::{Token, TokenWithSpan};
 
@@ -34,9 +34,9 @@ pub(super) struct SqlNameGuard {
     /// FROM 表名限定名链的剩余词元下标（`.`/链段）：链内词元一律
     /// 位置保护（表名组成部分），链尽武装别名位（V60 六轮阻断 1）
     table_chain_until: Option<usize>,
-    /// 查询帧作用域栈（与 collect_sql_names 同口径分配 qid）
-    query_stack: Vec<u64>,
-    next_qid: u64,
+    /// 查询项作用域机（与 collect_sql_names 同口径——两遍必须产出
+    /// 相同 qid 序列才能对齐别名可见范围）
+    scope: QueryScope,
     /// 括号帧栈（同 collect_sql_names）：query 帧内 FROM 算子句
     paren_q: Vec<ParenFrame>,
 }
@@ -53,21 +53,19 @@ impl SqlNameGuard {
             into_chain: false,
             insert_cols: None,
             table_chain_until: None,
-            query_stack: Vec::new(),
-            next_qid: 0,
+            scope: QueryScope::new(),
             paren_q: Vec::new(),
         }
     }
 
-    /// 别名在当前位置是否可见：作用域 0（顶层）恒可见；帧 id 须在当前
-    /// 查询块祖先栈内（相关子查询引用祖先别名保持；内层定义不外泄）。
+    /// 别名在当前位置是否可见：作用域 0（非查询语句 FROM 域）恒可见；
+    /// 帧 id 须在当前查询项祖先栈内（相关子查询引用祖先别名保持；
+    /// UNION 兄弟分支/CTE 体等内层定义不外泄——见 QueryScope）。
     fn alias_visible(&self, lower: &str) -> bool {
         let Some(scopes) = self.aliases.get(lower) else {
             return false;
         };
-        scopes
-            .iter()
-            .any(|&q| q == 0 || self.query_stack.contains(&q))
+        self.scope.visible(scopes)
     }
 
     /// 每词元喂一次；返回处置动作。
@@ -175,8 +173,13 @@ impl SqlNameGuard {
         }
     }
 
-    /// 关键字分支：子句状态迁移（全部返回 Scan）。
+    /// 关键字分支：查询级关键字先处置作用域机（与 collect 同口径），
+    /// 再做子句状态迁移（全部返回 Scan）。
     fn feed_keyword(&mut self, sql_text: &str, tokens: &[TokenWithSpan], i: usize, word: &str) {
+        let in_query = self.paren_q.last().map(|f| f.query).unwrap_or(true);
+        if in_query {
+            self.scope.on_keyword(word);
+        }
         match word {
             "AS" => self.as_protect = true,
             "INTO" => {
@@ -192,9 +195,7 @@ impl SqlNameGuard {
                 // 只认查询子句 FROM：DISTINCT FROM 运算符与表达式括号域
                 // 内的函数语法 FROM 不进入 FROM 状态（否则 `(expr)` 会被
                 // 当子查询组整体跳过，组内 PL 变量失去替换）
-                let in_query = self.paren_q.last().map(|f| f.query).unwrap_or(true)
-                    && !from_is_distinct_operator(tokens, sql_text, i);
-                if in_query {
+                if in_query && !from_is_distinct_operator(tokens, sql_text, i) {
                     self.in_from = true;
                     self.expect_table = true;
                     self.alias_armed = false;
@@ -209,7 +210,8 @@ impl SqlNameGuard {
                 self.alias_armed = false;
             }
             "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "UNION" | "MINUS"
-            | "INTERSECT" | "SET" | "VALUES" | "SELECT" | "CONNECT" | "START" | "RETURNING" => {
+            | "INTERSECT" | "EXCEPT" | "SET" | "VALUES" | "SELECT" | "CONNECT" | "START"
+            | "RETURNING" => {
                 self.in_from = false;
                 self.expect_table = false;
                 self.alias_armed = false;
@@ -261,7 +263,8 @@ impl SqlNameGuard {
     }
 
     /// `(` 分支：INSERT 列清单域优先；表因子括号消耗 expect_table；
-    /// 查询域 `(` 分配 qid 并压帧栈。
+    /// 查询域 `(` 压帧栈（帧本身不压作用域栈——帧内 SELECT/WITH 各自开
+    /// 查询项，`)` 按 qdepth 截断回卷，见 QueryScope）。
     fn feed_lparen(&mut self, sql_text: &str, tokens: &[TokenWithSpan], i: usize) -> GuardAction {
         if self.into_armed {
             // INSERT INTO 表 ( 列清单：括号域抑制（对 paren_q 不可见——
@@ -279,16 +282,9 @@ impl SqlNameGuard {
             self.alias_armed = self.in_from;
         }
         let query = lparen_opens_query(tokens, sql_text, i);
-        let qid = if query {
-            self.next_qid += 1;
-            self.query_stack.push(self.next_qid);
-            self.next_qid
-        } else {
-            0
-        };
         self.paren_q.push(ParenFrame {
             query,
-            qid,
+            qdepth: self.scope.depth(),
             in_from: self.in_from,
             expect_table: self.expect_table,
             alias_armed: self.alias_armed,
@@ -300,12 +296,10 @@ impl SqlNameGuard {
         GuardAction::Scan
     }
 
-    /// `)` 分支：弹帧回卷 FROM 状态；查询帧同步弹作用域栈。
+    /// `)` 分支：弹帧回卷 FROM 状态与作用域栈深（帧内查询项全部弹出）。
     fn feed_rparen(&mut self) {
         if let Some(f) = self.paren_q.pop() {
-            if f.qid != 0 {
-                self.query_stack.pop();
-            }
+            self.scope.truncate(f.qdepth);
             self.in_from = f.in_from;
             self.expect_table = f.expect_table;
             self.alias_armed = f.alias_armed;

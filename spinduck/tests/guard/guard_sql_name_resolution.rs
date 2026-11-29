@@ -380,3 +380,114 @@ fn should_keep_ancestor_alias_visible_inside_subquery() {
         .unwrap();
     assert_eq!(r, SpinValue::Int(1), "相关子查询引用祖先别名 s 须保持");
 }
+
+/// 七轮阻断 1（UNION 兄弟分支别名互抑）：`FROM supplier s UNION ALL
+/// SELECT s FROM sys_dummy`——第一分支的别名 s 是兄弟块作用域，不得
+/// 抑制第二分支的 PL 变量 s（参照 1,9；旧实现第二分支 s 未替换，
+/// 运行期 KERNEL-0010 column s not found）。
+#[test]
+fn should_not_leak_union_branch_alias_to_sibling_branch() {
+    let ddl = [
+        "CREATE TABLE supplier(s_suppkey INTEGER)",
+        "CREATE TABLE result_union(v INTEGER)",
+        "INSERT INTO supplier VALUES (1)",
+    ];
+    let sql = "CREATE OR REPLACE PROCEDURE prc_union(s IN NUMBER) IS \
+        BEGIN \
+        DELETE FROM result_union; COMMIT; \
+        INSERT INTO result_union(v) \
+          SELECT s.s_suppkey FROM supplier s \
+          UNION ALL SELECT s FROM sys_dummy; \
+        COMMIT; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    eng.call("prc_union", &[SpinValue::Int(9)]).unwrap();
+    assert_eq!(
+        rows_text(&eng, "SELECT v FROM result_union ORDER BY v"),
+        vec!["1", "9"],
+        "UNION 兄弟分支互不可见：分支一别名 s 不抑制分支二 PL 变量 s"
+    );
+}
+
+/// 七轮阻断 2（CTE 体被父查询别名抑制）：`WITH c AS (SELECT s AS v …)`
+/// 的 CTE 体是 WITH 帧子块、不是主查询块子块——主查询 FROM 后定义的
+/// 别名 s（文本上在 CTE 之后）对 CTE 体不可见，体内 s 按 PL 变量替换
+/// （参照 x=9, n=2；旧实现 CTE 体 s 未替换 → KERNEL-0010）。
+#[test]
+fn should_not_leak_main_query_alias_into_cte_body() {
+    let ddl = [
+        "CREATE TABLE sys_dummy2(dummy VARCHAR)",
+        "CREATE TABLE supplier2(s_suppkey INTEGER)",
+        "INSERT INTO sys_dummy2 VALUES ('X')",
+        "INSERT INTO supplier2 VALUES (1), (2)",
+    ];
+    let sql = "CREATE OR REPLACE FUNCTION f_cte(s IN NUMBER) RETURN NUMBER IS \
+         x NUMBER; n NUMBER; BEGIN \
+         WITH c AS (SELECT s AS v FROM sys_dummy2) \
+         SELECT c.v, COUNT(*) INTO x, n FROM c, supplier2 s GROUP BY c.v; \
+         RETURN x * 10 + n; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    let r = eng
+        .call("f_cte", &[SpinValue::Int(9)])
+        .unwrap()
+        .return_value
+        .unwrap();
+    assert_eq!(
+        r,
+        SpinValue::Int(92),
+        "CTE 体内 s 按 PL 变量替换（x=9），主查询别名 s 不外泄（n=2）"
+    );
+}
+
+/// 派生表反例（七轮口径同六轮阻断 2）：FROM 派生表 `(SELECT … FROM
+/// supplier s)` 的内层别名 s 不泄漏到外层——外层 `s +` 按 PL 变量
+/// 替换（参照 7 + COUNT(*)=2 → 9）。
+#[test]
+fn should_not_leak_derived_table_alias_to_outer_scope() {
+    let ddl = [
+        "CREATE TABLE supplier(s_suppkey INTEGER)",
+        "INSERT INTO supplier VALUES (1), (2)",
+    ];
+    let sql = "CREATE OR REPLACE FUNCTION f_dt(s IN NUMBER) RETURN NUMBER IS \
+         x NUMBER; BEGIN \
+         SELECT s + dt.c INTO x \
+         FROM (SELECT COUNT(*) AS c FROM supplier s) dt, sys_dummy; \
+         RETURN x; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    let r = eng
+        .call("f_dt", &[SpinValue::Int(7)])
+        .unwrap()
+        .return_value
+        .unwrap();
+    assert_eq!(r, SpinValue::Int(9), "派生表内层别名 s 不外泄外层");
+}
+
+/// 正向 CTE 引用守护：后续 CTE 以表名引用先前 CTE（`b AS (SELECT v
+/// FROM a)`）保持可用；CTE 体内 PL 变量照常绑定。
+#[test]
+fn should_keep_forward_cte_reference_and_bind_inner_variable() {
+    let ddl = [
+        "CREATE TABLE sys_dummy2(dummy VARCHAR)",
+        "INSERT INTO sys_dummy2 VALUES ('X')",
+    ];
+    let sql = "CREATE OR REPLACE FUNCTION f_ctef(s IN NUMBER) RETURN NUMBER IS \
+         n NUMBER; BEGIN \
+         WITH a AS (SELECT s AS v FROM sys_dummy2), \
+              b AS (SELECT v FROM a) \
+         SELECT COUNT(*) INTO n FROM b WHERE v = s; \
+         RETURN n; END;";
+    let mut eng = engine(&ddl);
+    eng.register(sql).unwrap();
+    let r = eng
+        .call("f_ctef", &[SpinValue::Int(9)])
+        .unwrap()
+        .return_value
+        .unwrap();
+    assert_eq!(
+        r,
+        SpinValue::Int(1),
+        "b 引用先前 CTE a 的表名保持；体内 s 按 PL 变量绑定"
+    );
+}

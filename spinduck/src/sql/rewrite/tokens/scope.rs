@@ -12,10 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct ParenFrame {
     /// 组内是查询（SELECT/WITH 开头）：组内 FROM 算子句
     pub(super) query: bool,
-    /// 查询帧的作用域 id（非查询帧为 0；查询帧自 1 起递增）。
-    /// 别名按帧 id 记录可见范围：定义块 + 祖先查询块可见，内层定义
-    /// 不泄漏到外层兄弟/父块（V60 六轮复审阻断 2）。
-    pub(super) qid: u64,
+    /// 进入括号前的 QueryScope 栈深：`)` 时 truncate 回卷（弹出帧内
+    /// 开出的全部查询项——UNION 兄弟替换/pop 语义由 QueryScope 维护）
+    pub(super) qdepth: usize,
     pub(super) in_from: bool,
     pub(super) expect_table: bool,
     pub(super) alias_armed: bool,
@@ -127,8 +126,80 @@ fn prev_word_is(tokens: &[TokenWithSpan], sql_text: &str, i: usize, word: &str) 
     false
 }
 
-/// 别名 → 定义处查询帧 id 集合（0 = 顶层，语句级可见；>0 = 该查询块
-/// 及其后代块内可见）。内层子查询定义的别名不泄漏到外层（V60 六轮
-/// 复审阻断 2：`(SELECT … FROM supplier s)` 的 s 曾整句抑制外层
-/// 同名 PL 变量 → 外层 `s` 未替换、运行期 KERNEL-0010）。
+/// 别名 → 定义处查询项 id 集合（0 = 非查询语句的 FROM 域，恒可见；
+/// 正数 = 该查询项及其后代块内可见）。内层子查询定义的别名不泄漏到外层
+/// （V60 六轮复审阻断 2：`(SELECT … FROM supplier s)` 的 s 曾整句抑制
+/// 外层同名 PL 变量 → 外层 `s` 未替换、运行期 KERNEL-0010）。
 pub(super) type AliasScopes = BTreeMap<String, BTreeSet<u64>>;
+
+/// 查询块作用域机：活动查询项（term）qid 栈 + 集合操作兄弟待决。
+///
+/// 可见性不变式（V60 七轮复审）：别名在**定义查询项 + 嵌套祖先项**
+/// 可见；以下互不可见——
+/// - `UNION`/`MINUS`/`INTERSECT`/`EXCEPT` 的兄弟分支（七轮阻断 1：
+///   `… FROM supplier s UNION ALL SELECT s FROM sys_dummy` 的 s 曾被
+///   兄弟分支别名抑制 → 外层 PL 变量 s 未替换、KERNEL-0010，参照 1,9）；
+/// - CTE 体与主查询等文本后继块（七轮阻断 2：`WITH c AS (…) SELECT …
+///   FROM c, supplier2 s` 的 CTE 体内 s 曾被主查询别名抑制）。
+///
+/// 查询项 = SELECT/WITH 开启的查询块；`(` 查询帧本身不压栈（其内容
+/// 由内部 SELECT/WITH 各自开项），帧经 `qdepth` 截断回卷。
+#[derive(Default)]
+pub(super) struct QueryScope {
+    /// 活动查询项 qid 栈（栈顶 = 最内层项；别名可见范围 = 栈内全部）
+    stack: Vec<u64>,
+    next_qid: u64,
+    /// 集合操作后待决：下一个 SELECT/WITH 开启兄弟块（弹旧项再压新项）
+    pending_sibling: bool,
+}
+
+impl QueryScope {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 当前最内层查询项 qid；无活动项（UPDATE/DELETE 等非 SELECT 语句的
+    /// FROM 域）= 0（`AliasScopes` 的 0 作用域恒可见，保持旧口径）。
+    pub(super) fn current(&self) -> u64 {
+        self.stack.last().copied().unwrap_or(0)
+    }
+
+    /// 别名作用域集合在当前位置是否可见：0 恒可见；否则 qid 须在当前
+    /// 查询项祖先栈内（相关子查询引用祖先别名保持；内层定义不外泄）。
+    pub(super) fn visible(&self, scopes: &BTreeSet<u64>) -> bool {
+        scopes.iter().any(|&q| q == 0 || self.stack.contains(&q))
+    }
+
+    /// 查询级关键字处置（仅查询域调用）：SELECT/WITH 开启新查询项；
+    /// UNION/MINUS/INTERSECT/EXCEPT 置兄弟待决；VALUES/TABLE 等无
+    /// SELECT 的分支形态清除待决（防止 pending 漂到无关子查询）。
+    pub(super) fn on_keyword(&mut self, word: &str) {
+        match word {
+            "SELECT" | "WITH" => self.open_term(),
+            "UNION" | "MINUS" | "INTERSECT" | "EXCEPT" => self.pending_sibling = true,
+            "VALUES" | "TABLE" => self.pending_sibling = false,
+            _ => {}
+        }
+    }
+
+    /// 开启查询项：pending 时先弹出现行项（集合操作兄弟块互不可见），
+    /// 再压新 qid（无 pending 时为嵌套子块，压在当前项之上）。
+    fn open_term(&mut self) {
+        if self.pending_sibling {
+            self.stack.pop();
+            self.pending_sibling = false;
+        }
+        self.next_qid += 1;
+        self.stack.push(self.next_qid);
+    }
+
+    /// 括号帧进入时的栈深（帧记入 ParenFrame.qdepth，`)` 时 truncate 回卷）。
+    pub(super) fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// 括号帧退出：截断到进入深度——弹出帧内开出的全部查询项。
+    pub(super) fn truncate(&mut self, depth: usize) {
+        self.stack.truncate(depth);
+    }
+}

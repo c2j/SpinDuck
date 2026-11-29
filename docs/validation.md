@@ -6020,13 +6020,25 @@ G.margin.fn / PR.hoist 的守护版）。
   `name_collect`/`name_guard`/`scope`；`rewrite_tokens` 与
   `rewrite_tokens_with_rules` 共用 `SqlNameGuard`）：
   - 第一遍 `collect_sql_names`：FROM 域内表别名收集（`FROM t x` /
-    `FROM t AS x` / 逗号连接 / JOIN），别名按**查询块帧**记录可见范围
-    ——帧 id ∈ {0 顶层} ∪ 当前祖先查询块栈：内层子查询定义的别名**不
-    泄漏到外层**（六轮复审阻断 2：`(SELECT COUNT(*) FROM supplier s)`
-    的 s 曾整句抑制外层同名 PL 变量 → 外层 `s` 未替换、运行期
-    KERNEL-0010；参照返回 9）；相关子查询引用祖先别名保持
-    （`should_keep_ancestor_alias_visible_inside_subquery`）。表名
-    **不登记**——裸表名在表达式里是整行结构体（C0 守护实测）。
+    `FROM t AS x` / 逗号连接 / JOIN），别名按**查询项（term）作用域**
+    记录可见范围——`QueryScope`（`tokens/scope.rs`）维护活动查询项
+    qid 栈：SELECT/WITH 开项、`UNION`/`MINUS`/`INTERSECT`/`EXCEPT` 置
+    兄弟待决（下一个 SELECT/WITH 弹旧项压新项=兄弟块互不可见）、
+    `(` 帧按 `qdepth` 截断回卷；可见性不变式 = **定义查询项 + 嵌套
+    祖先项**可见。内层/兄弟/文本后继块定义的别名**不泄漏**：
+    - 六轮阻断 2：`(SELECT COUNT(*) FROM supplier s)` 的 s 曾整句
+      抑制外层同名 PL 变量 → 外层 `s` 未替换、运行期 KERNEL-0010
+      （参照返回 9）；
+    - 七轮阻断 1：`… FROM supplier s UNION ALL SELECT s FROM sys_dummy`
+      的兄弟分支别名曾互抑 → 第二分支 PL 变量 s 未替换、KERNEL-0010
+      （参照 1,9）；
+    - 七轮阻断 2：`WITH c AS (SELECT s AS v …) SELECT … FROM c,
+      supplier2 s` 的 CTE 体是 WITH 帧子块而非主查询块子块——主查询
+      FROM 别名（文本上在 CTE 之后）对 CTE 体不可见，体内 s 按 PL
+      变量替换（参照 x=9,n=2）；
+    相关子查询引用祖先别名保持（`should_keep_ancestor_alias_visible_
+    inside_subquery`）。表名**不登记**——裸表名在表达式里是整行
+    结构体（C0 守护实测）。
   - 第二遍位置保护：FROM/JOIN/UPDATE/INTO 之后的表名按**完整限定名
     链** `name(.name)*` 扫描（`qualified_table_chain_end`，含
     QuotedIdent/Keyword 右段与注释穿插）——链段逐词元 Protect、链尽
@@ -6062,12 +6074,15 @@ G.margin.fn / PR.hoist 的守护版）。
 
 ### 守护与探针证据
 
-- `tests/guard/guard_sql_name_resolution.rs`（12 例）：G.late（别名遮蔽）/
+- `tests/guard/guard_sql_name_resolution.rs`（16 例）：G.late（别名遮蔽）/
   C0（参数名=表名）/ D0（列别名=变量）/ X2（INSERT 列清单）/ D1 /
   G.margin.fn+PR.hoist（DATE 键集翻页）/ SUBSTRING FROM /
   IS NOT DISTINCT FROM / CAST…AS Keyword 回归 /
   `main.item item` 限定名链别名（六轮阻断 1）/
-  内层子查询别名不泄漏外层（六轮阻断 2）/ 相关子查询祖先别名可见。
+  内层子查询别名不泄漏外层（六轮阻断 2）/ 相关子查询祖先别名可见 /
+  UNION 兄弟分支别名互不抑制（七轮阻断 1，参照 1,9）/
+  CTE 体不被主查询别名抑制（七轮阻断 2，参照 x=9,n=2）/
+  派生表内层别名不外泄（七轮口径守护）/ 正向 CTE 引用早期 CTE 名保持。
 - 探针复跑（`run_probes.sh`）：`converted_ba=6` 不回退；
   C0.fn/D0.fn/X2/G.service(.fn)/G.ship/G.global(.fn) KERNEL-0011→ok；
   **G.late/G.margin.fn/PR.hoist ERR→OK**；off_err 16→10（余下均为预期
@@ -6185,3 +6200,23 @@ fold 与 ast.rs MOD 分支同口径分流：
   规约括号域后按上表分流；`rewrite_mod_zero`/`rewrite_mod_zero_mode`
   贯穿 `spec: bool`。守护：`wnums` 逐值累计和 + 变量除数 BIZ-0136 +
   `mod()` 形态同口径（`guard_pl_mod_reject.rs`）。
+
+### 六轮复审阻断：mod() 混合链漏改写 + Keyword 主元不识别（修复 `04bf898`）
+
+- **阻断 1（混合链）**：`mod_spans` 命中 `mod()` 后 `i = sp.next` 跳过
+  闭括号，外层 `%` 链漏改写——`mod(x, 2) % 0` 静默走内核 NULL 语义
+  （参照 1,0,1）；`SUM(x) OVER (ORDER BY mod(x, 2) % 0)` 规约内同病
+  （参照 6,2,6，旧值 6,6,6）。修复：`mod(` 后紧跟 `) %` 时改走
+  `chain_span`——`mod(...)` 作为完整左操作数继续参与外层 `%` 链，
+  `operand_of` 递归改写 mod 调用自身；普通表达式与 spec 规约口径
+  同适用，unsafe/字面量分流对新链位置照常生效。
+- **阻断 2（Keyword 主元）**：`concat.rs` 的 `keyword_primary` 只枚举
+  CAST/EXTRACT/TRIM/SUBSTRING/POSITION/OVERLAY/INTERVAL——`COALESCE`
+  等 Keyword 未识别，`(` 参数组被当独立主元 → 派生表注入函数实参，
+  `SELECT coalesce(x, 0) % 0` 产出非法 SQL。修复：通用规则——
+  **Keyword + `(` 即完整主元**（`KEYWORD_NON_CALL` 排除 CASE/EXISTS/
+  INTERVAL 等子句/构造关键字），不再枚举有限函数名。
+- 守护：`mod_zero` 单测 4（混合链普通/spec 两形态 + mod() 作链
+  操作数）+ `guard_pl_mod_reject.rs` e2e 3（`mod(x,2) % 0` → 1,0,1；
+  规约 `ORDER BY mod(x,2) % 0` → 6,2,6；`coalesce(x,0) % 0` → 被除数）；
+  操作数形态矩阵（Zero/NonZero/Null/变量除数 × 普通/规约）逐格钉住。
