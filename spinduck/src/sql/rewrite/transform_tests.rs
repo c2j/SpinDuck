@@ -1,7 +1,7 @@
 //! 解析级变换与规则重命名单测（自 `rewrite.rs` 拆分，AGENTS §3；断言一字不改）。
 
 use crate::sql::rewrite::{
-    apply_ast_transforms, oracle_format_to_strftime, rewrite_tokens_with_rules,
+    apply_ast_transforms, oracle_format_to_strftime, rewrite_tokens, rewrite_tokens_with_rules,
 };
 
 #[test]
@@ -172,4 +172,33 @@ fn should_reject_single_argument_mod_with_biz_0133() {
     // 与中缀 MOD 的 BIZ-0126（gate/dialect.rs 词元扫描）分属不同拒绝点
     let err = apply_ast_transforms("SELECT mod(v) INTO x FROM t").unwrap_err();
     assert_eq!(err.code.0, "BIZ-0133", "{}", err.message);
+}
+
+#[test]
+fn should_switch_query_term_for_values_branch_in_union() {
+    // 九轮阻断：UNION 的 VALUES/TABLE 兄弟分支必须切换查询项——
+    // `… FROM supplier s UNION ALL VALUES(s) LIMIT s` 的 VALUES 分支
+    // 不继承左支 SELECT 别名 s，PL 标量 s 正常绑定为 $v_s
+    // （旧实现 VALUES(s) 原样保留 → 运行期 KERNEL-0010）。
+    let u = rewrite_tokens(
+        "SELECT s_suppkey FROM supplier s UNION ALL VALUES(s) LIMIT s",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("VALUES($v_s)"), "{}", u.text);
+    assert!(u.text.contains("LIMIT $v_s"), "{}", u.text);
+}
+
+#[test]
+fn should_switch_query_term_for_table_branch_in_union() {
+    // TABLE 兄弟分支同口径：`UNION ALL TABLE t2` 切换查询项后，
+    // 左支别名对分支后续词元不可见（ORDER BY 不终止查询项，别名
+    // 可见性差异在此暴露；LIMIT/OFFSET/FETCH 会 end_term 使两态
+    // 一致，不适合做判别位）。
+    let u = rewrite_tokens(
+        "SELECT a FROM t1 x UNION ALL TABLE t2 ORDER BY x",
+        &["x".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("ORDER BY $v_x"), "{}", u.text);
 }

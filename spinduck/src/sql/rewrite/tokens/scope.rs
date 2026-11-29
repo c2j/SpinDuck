@@ -183,18 +183,20 @@ impl QueryScope {
     }
 
     /// 查询级关键字处置（仅查询域调用）：SELECT/WITH 开启新查询项；
-    /// UNION/MINUS/INTERSECT/EXCEPT 置兄弟待决；VALUES/TABLE 等无
-    /// SELECT 的分支形态清除待决（防止 pending 漂到无关子查询）；
-    /// LIMIT/OFFSET/FETCH 结束最内层查询项（八轮复审阻断：
-    /// `… UNION ALL SELECT … FROM sys_dummy s LIMIT s` 的末位项
-    /// 别名 s 曾在外层 LIMIT 仍活跃 → PL 变量 s 未替换、
+    /// UNION/MINUS/INTERSECT/EXCEPT 置兄弟待决；VALUES/TABLE 与
+    /// SELECT 同口径开新查询项——集合操作的 VALUES/TABLE 兄弟分支
+    /// 消费待决弹出现行项再压新项（九轮阻断：
+    /// `… FROM supplier s UNION ALL VALUES(s) LIMIT s` 的 VALUES 分支
+    /// 曾不切项 → 左支别名 s 遮蔽 PL 标量 → VALUES(s) 未替换、
+    /// 运行期 KERNEL-0010）；LIMIT/OFFSET/FETCH 结束最内层查询项
+    /// （八轮复审阻断：`… UNION ALL SELECT … FROM sys_dummy s LIMIT s`
+    /// 的末位项别名 s 曾在外层 LIMIT 仍活跃 → PL 变量 s 未替换、
     /// KERNEL-0010，参照 result={1,2}）。ORDER BY 不在此列——
     /// 集合查询的 ORDER BY 仍处查询项内，该处别名须保持可见。
     pub(super) fn on_keyword(&mut self, word: &str) {
         match word {
-            "SELECT" | "WITH" => self.open_term(),
+            "SELECT" | "WITH" | "VALUES" | "TABLE" => self.open_term(),
             "UNION" | "MINUS" | "INTERSECT" | "EXCEPT" => self.pending_sibling = true,
-            "VALUES" | "TABLE" => self.pending_sibling = false,
             "LIMIT" | "OFFSET" | "FETCH" => self.end_term(),
             _ => {}
         }
