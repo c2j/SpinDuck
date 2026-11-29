@@ -6023,7 +6023,9 @@ G.margin.fn / PR.hoist 的守护版）。
     `FROM t AS x` / 逗号连接 / JOIN），别名按**查询项（term）作用域**
     记录可见范围——`QueryScope`（`tokens/scope.rs`）维护活动查询项
     qid 栈：SELECT/WITH 开项、`UNION`/`MINUS`/`INTERSECT`/`EXCEPT` 置
-    兄弟待决（下一个 SELECT/WITH 弹旧项压新项=兄弟块互不可见）、
+    兄弟待决（下一个 SELECT/WITH/VALUES/TABLE 弹旧项压新项=兄弟块
+    互不可见——VALUES/TABLE 是集合操作的合法分支形态，与 SELECT
+    同口径 `open_term`）、
     `LIMIT`/`OFFSET`/`FETCH` 终止子句结束最内层查询项（栈条目
     `ended` 标记、保留占位——`LIMIT 1 OFFSET 2` 连写不重复结束
     父项；ORDER BY 不在此列，集合查询的 ORDER BY 仍处查询项内
@@ -6045,6 +6047,12 @@ G.margin.fn / PR.hoist 的守护版）。
       不再可见，LIMIT 的 s 按 PL 变量绑定（参照 result={1,2}；
       修复前末位项不结束 → s 被别名抑制未替换 → KERNEL-0010
       column s not found）；
+    - 九轮阻断：`… FROM supplier s UNION ALL VALUES(s) LIMIT s` 的
+      VALUES/TABLE 兄弟分支此前只清兄弟待决不切项——左支别名 s 在
+      VALUES 行内仍可见，PL 标量 s 被位置保护原样保留 → 运行期
+      KERNEL-0010；VALUES/TABLE 现与 SELECT/WITH 同口径开新查询项
+      （消费待决弹出现行项压新项），兄弟分支互不可见、PL 变量正常
+      绑定；
     相关子查询引用祖先别名保持（`should_keep_ancestor_alias_visible_
     inside_subquery`）。表名**不登记**——裸表名在表达式里是整行
     结构体（C0 守护实测）。
@@ -6093,6 +6101,10 @@ G.margin.fn / PR.hoist 的守护版）。
   CTE 体不被主查询别名抑制（七轮阻断 2，参照 x=9,n=2）/
   派生表内层别名不外泄（七轮口径守护）/ 正向 CTE 引用早期 CTE 名保持 /
   UNION 外层 LIMIT 的 PL 标量绑定（八轮阻断，参照 result={1,2}）。
+- `rewrite_tokens` 单测 +2（九轮阻断）：`should_switch_query_term_
+  for_values_branch_in_union`（`VALUES(s)`/`LIMIT s` → `$v_s`）、
+  `should_switch_query_term_for_table_branch_in_union`（TABLE 分支
+  ORDER BY 别名不可见）。
 - 探针复跑（`run_probes.sh`）：`converted_ba=6` 不回退；
   C0.fn/D0.fn/X2/G.service(.fn)/G.ship/G.global(.fn) KERNEL-0011→ok；
   **G.late/G.margin.fn/PR.hoist ERR→OK**；off_err 16→10（余下均为预期
@@ -6255,7 +6267,9 @@ fold 与 ast.rs MOD 分支同口径分流：
 - **`literal_class` typecast 剥离**：除数分类前剥 `::TYPE[(…)]`
   后缀与整体包裹括号（单循环交替剥）——`0::int`/`2::int`/
   `(0)::int` 与字面量同零性，Zero/NonZero/Null 分流对 typecast
-  形态照常适用。
+  形态照常适用。（**八轮更正**：剥离口径只适用于 cast 结果与基底
+  同零性的情形；`0.4::INTEGER` 类"cast 后值异号"已由八轮
+  `cast_literal_class` 按类型语义接管，见末节。）
 - 操作数形态矩阵**第 4 版**：`::TYPE` 后缀叠加进全部既有格——
   mod() 闭括号后（`mod(x,2)::int % 0`）、`%` 两侧操作数
   （`x::int % 0`、`0 % y::int`）、二元 `+/-` 之前
@@ -6265,3 +6279,47 @@ fold 与 ast.rs MOD 分支同口径分流：
   `mod(1,2)::integer % 0` → Int(1)；`'10000'::integer - 7 % 1000`
   → Int(9993)）；`mod_zero` 单测 36（typecast 链边界、literal_class
   typecast 剥离、binary/unary +/- 边界矩阵）。
+
+### 八轮复审阻断：cast 后零性 + 多词类型名（修复 `6b0da82`）
+
+- **阻断 1（cast 后零性）**：`literal_class` 剥掉 `::TYPE` 后按基底
+  字面量判零——`0.4::INTEGER` 被判 NonZero 走内核 `%`，但整数族
+  cast 实测**四舍五入、半数远离零**（DuckDB 1.5.5/openGauss 同口径：
+  `0.4::int`→0、`0.5::int`→1、`2.5::int`→3、`-0.5::int`→-1，
+  非截断），除数实为 0 → `COUNT(*) % 0.4::INTEGER` 静默 NULL
+  （参照 3）；窗口规约 `x % 0.4::INTEGER` 同病（参照 1,1/2,3/3,6，
+  旧值 6,6,6）。修复：`数值 :: 类型` 按 **cast 后值**分类
+  （`cast_literal_class`，`mod_zero/operand.rs`）——
+  - 整数族（INT/INTEGER/INT2/4/8/SMALLINT/BIGINT/TINYINT）：按 s=0
+    位小数"半数远离零"判零；
+  - DECIMAL/NUMERIC(p,s)：按 s 位小数舍入判零（`DECIMAL(10)`=s0；
+    裸 `DECIMAL` 无参数两侧口径不一 → Other）；
+  - 浮点族（FLOAT/REAL/FLOAT4、DOUBLE/DOUBLE PRECISION/FLOAT8）：
+    保值——值恰为 0 → Zero，|v| ≥ 类型最小正规数保守界
+    （1e-37 / 1e-300）→ NonZero，可能下溢为 0（`1e-50::REAL`）
+    → Other；
+  - NULL 基底 → Null；非数值基底/未知类型/类型名+参数组不能被
+    `type_suffix_at` 整体消费 → **Other**（unsafe/spec 分支
+    显式 BIZ-0136，不静默回落内核 NULL 语义）。
+  零性判定用**十进制精确比较**（`parse_decimal` 尾数 M×10^e 与
+  阈值 coef×10^t 的数字串比较，`cmp_scaled_int`）——不经过 f64，
+  `0.05::decimal(10,1)`=0.1、`0.5::int`=1 等边界值精确可判。
+- **阻断 2（多词类型名）**：`maybe_typecast` 只消费一个类型词——
+  `1::DOUBLE PRECISION % 0` 的 PRECISION（Keyword）留在主元边界
+  外，外层 `% 0` 未改写静默 NULL（参照 1）。修复：类型名消费抽为
+  `type_suffix_at`（`concat.rs`）——首词 + `type_word_continues`
+  已知续词组合（DOUBLE PRECISION / CHARACTER|CHAR [NATIONAL]
+  VARYING / TIMESTAMP|TIME [WITH|WITHOUT] TIME [ZONE]）+
+  `(p[,s])` 参数组；续词只在 (前词,候选词) 命中已知组合时消费，
+  `a::int FROM`/`a::int alias` 的后续词元不误吞。
+- 操作数形态矩阵**第 5 版**：cast 后零性格叠加进全部既有格——
+  整数族舍入边界（0.4/0.5/1.5/-0.4）× DECIMAL 标度（0.04/0.05
+  @s1、0.4@s0、裸 DECIMAL）× 浮点保值/下溢（0.4::DOUBLE、
+  1e-50::REAL）× 多词类型名（DOUBLE PRECISION/CHARACTER VARYING）
+  出现在 mod() 闭括号后、`%` 两侧、聚合/窗口操作数位置。
+- 守护：`guard_pl_mod_reject.rs` 33 例（+3 e2e：`COUNT(*) %
+  0.4::INTEGER` → Int(3)；窗口规约 `x % 0.4::INTEGER` →
+  1,1/2,3/3,6；`(1::DOUBLE PRECISION % 0)::INTEGER` → Int(1)）；
+  `mod_zero` 单测 42（cast 零性分类矩阵 + 多词类型链改写形态）。
+  红→绿实测：修复前 `0.4::INTEGER` 判 NonZero、`DOUBLE PRECISION`
+  只消费 DOUBLE 一词。
