@@ -1,7 +1,7 @@
 # SpinDuck 集合化差距报告：论文调研与探针验证
 
-> **日期**：2026-11-28（第 3 版：按 `docs/performance-optimization/docs/papers/` 收集的论文逐篇补齐案例并评估）
-> **被测**：`spinduck 0.4.0`，`git_head=229c039`（`spinduck/src` 无未提交改动）
+> **日期**：2026-11-30（第 3 版：按 `docs/performance-optimization/docs/papers/` 收集的论文逐篇补齐案例并评估；证据重绑 head 7645eea）
+> **被测**：`spinduck 0.4.0`，`git_head=7645eea`（`spinduck/src` 无未提交改动，见 `reports/run_env.txt`）
 > **范围**：游标循环及循环内逻辑 → 集合化 SQL 的**可转换面**，以及论文案例暴露出的解释器正确性问题。
 > 不含性能；没有 GaussDB 参照侧。
 > **证据**：探针包 `golden/paper_set_oriented_probes/`，复现命令
@@ -11,7 +11,12 @@
 
 ## 1. 摘要
 
-1. **最要紧的发现不在集合化，在解释器的数值语义——已全部对齐参照（2026-11-28）。**
+1. **最要紧的发现不在集合化，在解释器的数值语义——已覆盖子集对齐参照（2026-11-30 复核）。**
+   「已全部对齐」收窄为：除法精度、`%` 取余的字面量/可证族路径、中缀 `MOD` 显式拒绝、
+   聚合族补证、运行期 typeof 分派等**本报告与守护覆盖的子集**与 openGauss 5.0.0 A 参照一致。
+   仍登记的分歧（不修）：不可证 acc 族的运行期分派 CASE 统一为 DOUBLE，
+   `pg_typeof(x % 1.5::DP)` 参照 `integer`、SpinDuck 落 `DOUBLE`（值相等、类型面漂移）；
+   规约（spec）模式下非字面量除子仍保守 BIZ-0136（无派生表零守卫可用）。
    修复前 PL 表达式里的除法算错且不报错：`10 / 3` 得 `3`，`1 / 100.0` 得 `0.0`，`(1 - 2 / 3) * 100`
    得 `100`。已按 GaussDB 参照实例（openGauss 5.0.0）实测对齐：整数 `/` 走 float8（15 位有效数字），
    DECIMAL `/` 走 PostgreSQL `select_div_scale`；期望矩阵入守护测试
