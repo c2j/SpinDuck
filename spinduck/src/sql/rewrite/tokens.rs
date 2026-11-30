@@ -1,10 +1,19 @@
 //! token 级改写遍历：PL 变量 → 命名占位符，`[functions]` 重命名（AGENTS §3 规模拆分）。
+//! SQL 名字守卫两遍扫描在子模块：`name_collect`（别名收集）/ `name_guard`
+//! （位置保护）/ `scope`（共享词法工具）。
 
+mod name_collect;
+mod name_guard;
+mod scope;
+
+use self::name_collect::collect_sql_names;
+use self::name_guard::{GuardAction, SqlNameGuard};
 use crate::error::EngineError;
 use crate::ir::BindSrc;
 use crate::ir::VarName;
 use ogsql_parser::token::tokenizer::Tokenizer;
 use ogsql_parser::token::Token;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 改写产物：占位符化 SQL 文本 + 按名绑定表（同名消重，保序）。
@@ -22,6 +31,8 @@ pub fn rewrite_tokens(sql_text: &str, var_names: &VarScope) -> Result<SqlUnit, E
     let tokens = Tokenizer::new(sql_text)
         .tokenize()
         .map_err(|e| EngineError::invariant(40, format!("tokenizer: {e}")))?;
+    let sql_names = collect_sql_names(sql_text, &tokens);
+    let mut guard = SqlNameGuard::new(sql_names);
     let mut out = String::with_capacity(sql_text.len());
     let mut binds: Vec<(String, SqlBindSrc)> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -29,14 +40,27 @@ pub fn rewrite_tokens(sql_text: &str, var_names: &VarScope) -> Result<SqlUnit, E
     // 限定名保护：前一个 token 为 '.' 时当前 Ident 是限定名的后半段
     // （table.column / package.routine），不是 PL 变量，禁止替换
     let mut prev_was_dot = false;
-    for tws in &tokens {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tws = &tokens[i];
         let gap = sql_text
             .get(cursor..tws.span.start)
             .ok_or_else(|| EngineError::invariant(41, "token span out of order".to_string()))?;
         out.push_str(gap);
+        let action = guard.protect(sql_text, &tokens, i, tws);
+        let protected = matches!(action, GuardAction::Protect);
         match &tws.token {
             Token::Ident(value) => {
                 let lower = value.to_ascii_lowercase();
+                if protected {
+                    // SQL 域标识符（表名/别名/别名限定前缀/INSERT 列/AS 别名）：
+                    // 原样保留，不替换（V60；守护 guard_sql_name_resolution.rs）
+                    out.push_str(&sql_text[tws.span.start..tws.span.end]);
+                    prev_was_dot = false;
+                    cursor = tws.span.end;
+                    i += 1;
+                    continue;
+                }
                 if !prev_was_dot {
                     if let Some(canon) = var_names.resolve_opt(&lower) {
                         let ph = format!("$v_{canon}");
@@ -46,6 +70,7 @@ pub fn rewrite_tokens(sql_text: &str, var_names: &VarScope) -> Result<SqlUnit, E
                         }
                         prev_was_dot = false;
                         cursor = tws.span.end;
+                        i += 1;
                         continue;
                     }
                 }
@@ -55,12 +80,14 @@ pub fn rewrite_tokens(sql_text: &str, var_names: &VarScope) -> Result<SqlUnit, E
                 out.push_str(&sql_text[tws.span.start..tws.span.end]);
                 prev_was_dot = true;
                 cursor = tws.span.end;
+                i += 1;
                 continue;
             }
             _ => out.push_str(&sql_text[tws.span.start..tws.span.end]),
         }
         prev_was_dot = false;
         cursor = tws.span.end;
+        i += 1;
     }
     out.push_str(&sql_text[cursor..]);
     Ok(SqlUnit {
@@ -178,6 +205,8 @@ pub fn rewrite_tokens_with_rules(
     let tokens = Tokenizer::new(sql_text)
         .tokenize()
         .map_err(|e| EngineError::invariant(40, format!("tokenizer: {e}")))?;
+    let sql_names = collect_sql_names(sql_text, &tokens);
+    let mut guard = SqlNameGuard::new(sql_names);
     let mut out = String::with_capacity(sql_text.len() + 64);
     let mut binds: Vec<(String, SqlBindSrc)> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -193,14 +222,24 @@ pub fn rewrite_tokens_with_rules(
             .get(cursor..tws.span.start)
             .ok_or_else(|| EngineError::invariant(41, "token span out of order".to_string()))?;
         out.push_str(gap);
+        let action = guard.protect(sql_text, &tokens, i, tws);
+        let protected = matches!(action, GuardAction::Protect);
         match &tws.token {
             Token::Ident(value) => {
                 let lower = value.to_ascii_lowercase();
-                let canon = if prev_was_dot {
+                let canon = if prev_was_dot || protected {
                     None
                 } else {
                     var_names.resolve_opt(&lower)
                 };
+                if protected {
+                    // SQL 域标识符：原样保留（V60）
+                    out.push_str(&sql_text[tws.span.start..tws.span.end]);
+                    prev_was_dot = false;
+                    cursor = tws.span.end;
+                    i += 1;
+                    continue;
+                }
                 if let Some(canon) = canon {
                     // 前瞻 `rec.field`：变量 + '.' + 标识符 → 记录字段绑定
                     if let (Some(dot), Some(field_tok)) = (tokens.get(i + 1), tokens.get(i + 2)) {

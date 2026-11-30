@@ -1,7 +1,7 @@
 //! 解析级变换与规则重命名单测（自 `rewrite.rs` 拆分，AGENTS §3；断言一字不改）。
 
 use crate::sql::rewrite::{
-    apply_ast_transforms, oracle_format_to_strftime, rewrite_tokens_with_rules,
+    apply_ast_transforms, oracle_format_to_strftime, rewrite_tokens, rewrite_tokens_with_rules,
 };
 
 #[test]
@@ -164,4 +164,113 @@ fn should_convert_oracle_format_tokens() {
         oracle_format_to_strftime("YYYYMMDDHH24MISS"),
         "%Y%m%d%H%M%S"
     );
+}
+
+#[test]
+fn should_reject_single_argument_mod_with_biz_0133() {
+    // `mod(a)` 单实参：ast.rs MOD 变换要求 2 实参 → BIZ-0133 显式拒绝；
+    // 与中缀 MOD 的 BIZ-0126（gate/dialect.rs 词元扫描）分属不同拒绝点
+    let err = apply_ast_transforms("SELECT mod(v) INTO x FROM t").unwrap_err();
+    assert_eq!(err.code.0, "BIZ-0133", "{}", err.message);
+}
+
+#[test]
+fn should_switch_query_term_for_values_branch_in_union() {
+    // 九轮阻断：UNION 的 VALUES/TABLE 兄弟分支必须切换查询项——
+    // `… FROM supplier s UNION ALL VALUES(s) LIMIT s` 的 VALUES 分支
+    // 不继承左支 SELECT 别名 s，PL 标量 s 正常绑定为 $v_s
+    // （旧实现 VALUES(s) 原样保留 → 运行期 KERNEL-0010）。
+    let u = rewrite_tokens(
+        "SELECT s_suppkey FROM supplier s UNION ALL VALUES(s) LIMIT s",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("VALUES($v_s)"), "{}", u.text);
+    assert!(u.text.contains("LIMIT $v_s"), "{}", u.text);
+}
+
+#[test]
+fn should_open_query_frame_for_parenthesized_values_branch() {
+    // 十轮阻断：括号包裹的 VALUES/TABLE 兄弟分支必须开查询帧——
+    // `… UNION ALL (VALUES(s))` 的 VALUES 词元须处于查询域，
+    // 消费兄弟待决切换查询项，PL 标量 s 正常绑定 $v_s
+    // （旧实现 lparen_opens_query 只认 SELECT/WITH，VALUES(s)
+    //  被左支别名 s 遮蔽未替换 → 运行期 KERNEL-0010）。
+    let u = rewrite_tokens(
+        "SELECT s_suppkey FROM supplier s UNION ALL (VALUES(s)) LIMIT s",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("VALUES($v_s)"), "{}", u.text);
+    assert!(u.text.contains("LIMIT $v_s"), "{}", u.text);
+}
+
+#[test]
+fn should_keep_set_output_alias_in_union_order_by() {
+    // 十轮阻断：集合操作输出别名作用域——首支 `AS s` 是集合结果
+    // 列名：集合尾 ORDER BY 可见（保留 s），兄弟分支与 LIMIT
+    // 表达式域不可见（s 绑 PL 标量 $v_s——LIMIT 不接受列引用）。
+    let u = rewrite_tokens(
+        "SELECT 5 AS s UNION ALL SELECT s FROM sys_dummy ORDER BY s LIMIT s",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("ORDER BY s LIMIT $v_s"), "{}", u.text);
+    assert!(u.text.contains("SELECT $v_s FROM sys_dummy"), "{}", u.text);
+}
+
+#[test]
+fn should_switch_query_term_for_table_branch_in_union() {
+    // TABLE 兄弟分支同口径：`UNION ALL TABLE t2` 切换查询项后，
+    // 左支别名对分支后续词元不可见（ORDER BY 不终止查询项，别名
+    // 可见性差异在此暴露；LIMIT/OFFSET/FETCH 会 end_term 使两态
+    // 一致，不适合做判别位）。
+    let u = rewrite_tokens(
+        "SELECT a FROM t1 x UNION ALL TABLE t2 ORDER BY x",
+        &["x".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("ORDER BY $v_x"), "{}", u.text);
+}
+
+#[test]
+fn should_keep_set_output_alias_for_parenthesized_first_branch() {
+    // 十一轮阻断 1：括号首支的集合输出别名——`((SELECT 5 AS s) UNION ALL
+    // SELECT 6 …)` 的首支查询项在 `)` 回卷时弹出、UNION 才成立；输出
+    // 别名 s 须经该成员 qid 提升，集合尾 ORDER BY s 保留列引用、
+    // LIMIT s 绑 PL 标量（旧实现 ORDER BY 被改写成 $v_s）。
+    let u = rewrite_tokens(
+        "((SELECT 5 AS s) UNION ALL SELECT 6 ORDER BY s LIMIT s)",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("ORDER BY s LIMIT $v_s"), "{}", u.text);
+}
+
+#[test]
+fn should_bind_pl_scalar_for_select_expr_same_as_output_alias() {
+    // 十一轮阻断 2：首支表达式与输出别名同名——`SELECT s AS s` 的表达式
+    // s 在集合成立前不是输出别名（成员分支体内不可见），须绑 PL 标量；
+    // `AS s` 仍是别名定义位（旧实现表达式 s 被过早保护原样保留）。
+    let u = rewrite_tokens(
+        "SELECT s AS s UNION ALL SELECT 1 ORDER BY s LIMIT s",
+        &["s".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("SELECT $v_s AS s"), "{}", u.text);
+    assert!(u.text.contains("ORDER BY s LIMIT $v_s"), "{}", u.text);
+}
+
+#[test]
+fn should_keep_table_relation_name_in_parenthesized_table_branch() {
+    // 十一轮阻断 3：括号 `TABLE` 的关系名——`TABLE x` 的 x 是表名位置
+    // （≡ SELECT * FROM x），不得按 PL 变量绑定（旧实现产出
+    // `(TABLE $v_x)` → parser syntax error）。
+    let u = rewrite_tokens(
+        "SELECT 1 AS x UNION ALL (TABLE x) ORDER BY x",
+        &["x".to_string()].into_iter().collect(),
+    )
+    .unwrap();
+    assert!(u.text.contains("(TABLE x)"), "{}", u.text);
+    assert!(u.text.contains("ORDER BY x"), "{}", u.text);
 }

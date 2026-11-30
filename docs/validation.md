@@ -5998,3 +5998,514 @@ IR 层无从检出，拒绝点只能在词元层。
 
 探针：新增 X4.pct0（`7 % 0` = 7）；X4.mod/retmod/modsql/lit 保持 `[BIZ-0126]` 拒绝且
 期望列按错误码对账（非阻断 3）。
+
+## V60. SQL 域名字位置保护 + DATE 绑定 ISO 序列化（2026-11-28，PR #70，stacked on #69）
+
+第三轮任务（接手 WIP 并按 TDD 补齐验证；探针 G.late / C0 / D0 / X2 / D1 /
+G.margin.fn / PR.hoist 的守护版）。
+
+### 参照实测（openGauss 5.0.0 A 模式）
+
+- 表别名遮蔽：`FROM supplier s` 与 `FOR s IN` 同名 s——该句 SQL 里的 s
+  （表名/别名/限定前缀）按别名执行；INSERT 的 `s.field` 无 FROM 域，名字归
+  外层循环记录（G.late = TPC-H Q21 形态）。
+- 参数名=表名（C0/sudf_20b）、列别名=局部变量（D0/sudf_8、D1）、INSERT 列
+  清单列名=循环变量（X2）：SQL 域与 PL 域同名互不干扰。
+- DATE：`d > v_od`、`d = v_od` 与键集翻页 `d > v_od OR (d = v_od AND k > v_ok)`
+  按日期值执行（G.margin.fn / PR.hoist 形态）；PL `v_od + 1` 参照=次日。
+
+### 实现
+
+- **名字解析两遍**（`sql/rewrite/tokens.rs` 主循环 + `tokens/` 子模块
+  `name_collect`/`name_guard`/`scope`；`rewrite_tokens` 与
+  `rewrite_tokens_with_rules` 共用 `SqlNameGuard`）：
+  - 第一遍 `collect_sql_names`：FROM 域内表别名收集（`FROM t x` /
+    `FROM t AS x` / 逗号连接 / JOIN），别名按**查询项（term）作用域**
+    记录可见范围——`QueryScope`（`tokens/scope.rs`）维护活动查询项
+    qid 栈：SELECT/WITH 开项、`UNION`/`MINUS`/`INTERSECT`/`EXCEPT` 置
+    兄弟待决（下一个 SELECT/WITH/VALUES/TABLE 弹旧项压新项=兄弟块
+    互不可见——VALUES/TABLE 是集合操作的合法分支形态，与 SELECT
+    同口径 `open_term`）、
+    `LIMIT`/`OFFSET`/`FETCH` 终止子句结束最内层查询项（栈条目
+    `ended` 标记、保留占位——`LIMIT 1 OFFSET 2` 连写不重复结束
+    父项；ORDER BY 不在此列，集合查询的 ORDER BY 仍处查询项内
+    别名须可见）、`(` 帧按 `gdepth`（括号嵌套深度）截断回卷——
+    弹出帧内开出的全部查询项，含栈深未增长的集合兄弟替换项；
+    可见性不变式 =
+    **定义查询项 + 嵌套祖先项**可见（ended 项除外）。内层/兄弟/
+    文本后继块定义的别名**不泄漏**：
+    - 六轮阻断 2：`(SELECT COUNT(*) FROM supplier s)` 的 s 曾整句
+      抑制外层同名 PL 变量 → 外层 `s` 未替换、运行期 KERNEL-0010
+      （参照返回 9）；
+    - 七轮阻断 1：`… FROM supplier s UNION ALL SELECT s FROM sys_dummy`
+      的兄弟分支别名曾互抑 → 第二分支 PL 变量 s 未替换、KERNEL-0010
+      （参照 1,9）；
+    - 七轮阻断 2：`WITH c AS (SELECT s AS v …) SELECT … FROM c,
+      supplier2 s` 的 CTE 体是 WITH 帧子块而非主查询块子块——主查询
+      FROM 别名（文本上在 CTE 之后）对 CTE 体不可见，体内 s 按 PL
+      变量替换（参照 x=9,n=2）；
+    - 八轮阻断：`… UNION ALL SELECT 2 FROM sys_dummy s LIMIT s` 的
+      末位分支查询项在外层 LIMIT/OFFSET/FETCH 处结束——其别名 s
+      不再可见，LIMIT 的 s 按 PL 变量绑定（参照 result={1,2}；
+      修复前末位项不结束 → s 被别名抑制未替换 → KERNEL-0010
+      column s not found）；
+    - 九轮阻断：`… FROM supplier s UNION ALL VALUES(s) LIMIT s` 的
+      VALUES/TABLE 兄弟分支此前只清兄弟待决不切项——左支别名 s 在
+      VALUES 行内仍可见，PL 标量 s 被位置保护原样保留 → 运行期
+      KERNEL-0010；VALUES/TABLE 现与 SELECT/WITH 同口径开新查询项
+      （消费待决弹出现行项压新项），兄弟分支互不可见、PL 变量正常
+      绑定；
+    - 十轮阻断 1：括号包裹的集合兄弟 `(VALUES(s))`/`(TABLE t)` 不开
+      查询帧——`lparen_opens_query` 只认 SELECT/WITH，帧内 VALUES
+      词元不处查询域 → 不切项、左支别名遮蔽 PL 标量（单元级产物
+      `VALUES(s)` 未替换；e2e 形态被 M2 ENG-0022 挡住不可达，守护
+      在 rewrite_tokens 层）；VALUES/TABLE 现同列查询帧首词；
+    - 十轮阻断 2：集合操作**输出别名作用域**——首支 select 列表
+      `AS s` 是集合结果列名：`SELECT 5 AS s UNION ALL SELECT s FROM
+      sys_dummy ORDER BY s LIMIT s` 修复前 `ORDER BY s` 被改写成
+      `$v_s`（DuckDB 拒参数进 ORDER BY，参照返回 5,9）。实现：
+      非 FROM 域 `AS`+Ident 先记为当前查询项输出别名候选，集合
+      成立（UNION/MINUS/INTERSECT/EXCEPT 首次作用，`SetFormed`
+      事件）时按**集合 id** 提升为 `SetOutputs`——成员分支体内
+      不可见（兄弟隔离不回退）、集合尾 ORDER BY（成员 `body_done`）
+      与 `)` 回卷后的外层上下文可见、LIMIT/OFFSET/FETCH 表达式域
+      整体抑制（`outputs_off`——LIMIT 不接受列引用，`LIMIT s` 的
+      s 只能是 PL 标量）；集合 id 按括号层延续（`level_set` 兜底
+      `a UNION (b) UNION c` 栈空跨帧），ORDER BY 仅在集合本层
+      gdepth 生效（括号成员自身 ORDER BY 不触发集合尾）；
+    相关子查询引用祖先别名保持（`should_keep_ancestor_alias_visible_
+    inside_subquery`）。表名**不登记**——裸表名在表达式里是整行
+    结构体（C0 守护实测）。
+  - 第二遍位置保护：FROM/JOIN/UPDATE/INTO 之后的表名按**完整限定名
+    链** `name(.name)*` 扫描（`qualified_table_chain_end`，含
+    QuotedIdent/Keyword 右段与注释穿插）——链段逐词元 Protect、链尽
+    才武装别名位（六轮复审阻断 1：`FROM main.item item` 单 token 消费
+    会让 Dot 清掉 alias_armed、真别名漏收 → `item.` 前缀被替换成
+    `$v_item.`、ENG-0045）；`AS` 后
+    **单 Ident 窗口** Protect（窗口只被 Ident/QuotedIdent 消费——
+    `CAST(x AS DECIMAL)` 等类型 Keyword 终结窗口，注释穿透；首版缺陷：
+    Keyword 不消费窗口会把 `CASE r.security_id` 的记录变量 `r` 误保护，
+    set_oriented_dummy Off 基线曾因此 0 行）；`INTO 表名 (` 的列清单
+    括号域深度抑制（X2；仅认紧跟表名的 `(`——SELECT..INTO/FETCH..INTO
+    不误挂；限定名 `.ident` 链 `into_chain` 与注释穿透）；**括号帧栈**
+    区分查询域/表达式域（`(` 后 SELECT/WITH 为查询帧，帧内 FROM 才算
+    子句 FROM——`SUBSTRING(… FROM …)`、`IS NOT DISTINCT FROM`、EXTRACT
+    函数语法 FROM 不误入，否则表达式括号组被整体跳过、组内 PL 变量
+    失去替换 → fn-site KERNEL-0010）；派生表 `(SELECT …)` 组内**正常
+    扫描**、组内 PL 变量仍替换（整体跳过会让 `FROM (SELECT … = p_x)`
+    绑定失败）；注释/提示对守卫状态透明。
+- **DATE 绑定**（`sql/exec_native.rs`）：fetch 侧 `ValueRef::Date32` →
+  ISO `YYYY-MM-DD` 文本（Hinnant civil_from_days 算法，无新依赖）；
+  绑定回内核时与 DATE 列比较走文本→DATE 隐式转换。修复前 Debug 落成
+  `Date32(8058)` 文本 → KERNEL-0010 invalid date field format。
+  Timestamp 仍 Debug 文本（登记未支持，见下）。
+
+### 已知缺口登记
+
+- PL 侧 DATE 算术 `v_od + 1`：参照=次日；本仓 DATE 以 ISO 文本承载、
+  算术未支持——ISO 文本进算术器按非数字字面量**显式拒绝（BIZ-0112）**，
+  守护 `should_reject_date_arithmetic_loudly_until_supported`；参照次日
+  语义登记为未支持项，不做静默文本算术。
+- Timestamp 绑定仍 Debug 文本（同 DATE 修复前形态），遇 Timestamp 绑定
+  比较时暴露，登记待办。
+
+### 守护与探针证据
+
+- `tests/guard/guard_sql_name_resolution.rs`（18 例）：G.late（别名遮蔽）/
+  C0（参数名=表名）/ D0（列别名=变量）/ X2（INSERT 列清单）/ D1 /
+  G.margin.fn+PR.hoist（DATE 键集翻页）/ SUBSTRING FROM /
+  IS NOT DISTINCT FROM / CAST…AS Keyword 回归 /
+  `main.item item` 限定名链别名（六轮阻断 1）/
+  内层子查询别名不泄漏外层（六轮阻断 2）/ 相关子查询祖先别名可见 /
+  UNION 兄弟分支别名互不抑制（七轮阻断 1，参照 1,9）/
+  CTE 体不被主查询别名抑制（七轮阻断 2，参照 x=9,n=2）/
+  派生表内层别名不外泄（七轮口径守护）/ 正向 CTE 引用早期 CTE 名保持 /
+  UNION 外层 LIMIT 的 PL 标量绑定（八轮阻断，参照 result={1,2}）/
+  集合输出别名在 UNION ORDER BY 保留 + LIMIT 绑 PL 标量（十轮阻断 2，
+  参照 5,9）。
+- `rewrite_tokens` 单测 +4（九/十轮阻断）：`should_switch_query_term_
+  for_values_branch_in_union`（`VALUES(s)`/`LIMIT s` → `$v_s`）、
+  `should_switch_query_term_for_table_branch_in_union`（TABLE 分支
+  ORDER BY 别名不可见）、`should_open_query_frame_for_parenthesized_
+  values_branch`（`(VALUES(s))` 括号帧，十轮阻断 1）、
+  `should_keep_set_output_alias_in_union_order_by`（输出别名作用域，
+  十轮阻断 2）。
+- 探针复跑（`run_probes.sh`）：`converted_ba=6` 不回退；
+  C0.fn/D0.fn/X2/G.service(.fn)/G.ship/G.global(.fn) KERNEL-0011→ok；
+  **G.late/G.margin.fn/PR.hoist ERR→OK**；off_err 16→10（余下均为预期
+  拒绝/已知缺口：BIZ-0126×4（X4.mod/retmod/modsql/lit）、ENG-0026
+  （FR.d）、X.dual、query 通道 UDF×2（B1.q/D5.q）、dbms_sql（D3）、
+  X1.plan 裸名跨文件顺序敏感 KERNEL-0011）；oracle EQ 10→**11/11 全 EQ**；
+  off_vs_expect 全 PASS；6 份已解决缺口 evidence 文件移除。
+- 全量门禁：fmt / clippy -D warnings / `cargo test --features cli`
+  全绿（75 套件，lib 797）。
+
+## V61. PR #69 三轮复审修复：MOD 拒绝边界补全 + 零模改写单次求值线性化（2026-11-28，stacked on #68）
+
+外部复审在 `879f4b7` 发现 2 阻断（我方独立复现确认并评论 PR），修复
+提交 `620cdd6`：
+
+### 阻断 1：中缀 MOD 拒绝边界不完整
+
+- 复现：`SELECT 7 mod null INTO v` / `SELECT null mod 3 INTO v` 登记成功
+  且静默返回 NULL；`RETURN 7 mod null` / `v := 'x' mod 3` 落 ENG-0022
+  （错码）；仅 `cast(7 as integer) mod 3` 正确 BIZ-0126。
+- 根因：`gate/dialect.rs` 的 `is_value_operand`/`starts_value` 词元类
+  覆盖不全（缺 NULL/TRUE/FALSE/CASE/CURRENT_DATE 等 Keyword、字符串、
+  运算符形态）；ogsql-parser 对这些形态同样有损解析，不能指望后续
+  解析报错。
+- 修复：值操作数/值起始补全全部可开始/结束值表达式的词元形态
+  （Keyword/字符串/运算符/原子词元），统一收敛 BIZ-0126；保留合法
+  尾随别名（`SELECT 7 mod FROM t`、`SELECT 7 mod,`）与 GROUP/ORDER
+  等子句关键字豁免。
+
+### 阻断 2：零模改写副作用双求值 + 指数膨胀
+
+- 复现：`mod_zero.rs::fold` 与 `ast.rs` MOD 分支把 acc/b 文本各复制
+  两份——易变操作数（nextval/random/UDF）求值两次（序列游标推进两次、
+  余数取第二次值）；长链 2^k 膨胀（16 操作数 89B→1,179,874B）。
+- 修复：弃用文本双份复制，改**标量子查询操作数绑定**
+  `(SELECT CASE WHEN b=0 THEN a ELSE a%b END FROM (SELECT a,b) t)`——
+  操作数各出现一次，CASE 只引用别名：单次求值、链式线性、NULL 传播
+  语义不变；不引入内核 UDF，DuckDB API 边界（AGENTS §1）不动。
+
+### 守护与探针证据
+
+- `guard_pl_mod_reject.rs` 17→19：`should_evaluate_volatile_mod_operand_once`
+  （`%` 与 `mod()` 两形态 nextval 后 currval=1，修复前余数取第二次值、
+  游标推进两次）、`should_fold_zero_mod_chain_in_static_sql`、
+  `should_keep_long_chain_rewrite_linear`（16 操作数改写输出 <20KB，
+  修复前 1,179,874B）、MOD null/字符串/CASE/关键字操作数拒绝族 +
+  尾随别名放行；`dialect.rs` 单测 10；模块头注释更正（`x % 0` 返回
+  被除数，非报除零）。
+- nit 补齐：`mod(a)` 单实参 → BIZ-0133（ast.rs "MOD requires 2
+  arguments"），单测 `should_reject_single_argument_mod_with_biz_0133`；
+  `rules.rs`/`rewrite-rules.toml`/`patterns.rs` 注释 ELSE 口径更正为
+  `a % b` 实际形态。
+- 探针复跑：X4 四例 BIZ-0126、X4.pct/pct0 PASS、`converted_ba=6`、
+  FR.q3 oracle=EQ，matrix/summary 与基线一致。
+- 全量门禁：fmt / clippy -D warnings / `cargo test --features cli`
+  全绿（797 lib + 全部集成）；`cargo audit` 按 CI 豁免清单通过。
+
+### 四轮复审阻断：聚合/窗口/子查询操作数不得入派生表（修复 `dd17640`）
+
+三轮"通过"结论撤回：外部复审在 `620cdd6` 复现三例（我方独立复现确认），
+绑定形态 `(SELECT … FROM (SELECT a,b) t)` 把操作数移出外层行/组上下文：
+
+- `SELECT x, COUNT(*) % 2 … GROUP BY x`：COUNT(*) 进无 FROM 派生表变
+  单行计数 → 分组值静默错误（外部复审给出参照与旧值逐组对照）；
+- `SELECT COUNT(*) % 2 FROM nums`：结果基数从一行变基表行数；
+- `SELECT SUM(x) OVER () % 2`：窗口函数进派生表 → KERNEL-0010。
+
+修复（`mod_zero/operand.rs`，自 mod_zero.rs 拆出）：操作数在**改写前**
+原文上判定 unsafe（DuckDB 1.5.5 聚合名集后随 lparen / OVER /
+`( SELECT|WITH` 子查询，保守方向只偏拒绝）；`extend_postfix` 把
+`OVER [名][(规约)]`/`FILTER (…)`/`WITHIN GROUP (…)` 粘合进主元——
+`primary_end` 不识别后缀时 `OVER ()` 空括号会错位成为 `%` 左操作数。
+fold 与 ast.rs MOD 分支同口径分流：
+
+- unsafe + 除数字面量 `0` → 整式退化为被除数（`MOD(n,0)=n` 精确）；
+- unsafe + 非零数值/NULL 字面量 → 不改写走内核原生 `%`（b≠0 两口径
+  一致，NULL 除数两侧皆得 NULL）；
+- unsafe + 其余除数（变量/表达式/不可判定）→ **显式 BIZ-0136**，
+  不静默（内核 `%` 零模=NULL vs `MOD(n,0)`=n 口径不同，必须 fail-loud）。
+
+`literal_class` 修复：Tokenizer 尾随 `Eof` 词元曾使分类恒 `Other`
+（剥括号判定另有 `match_paren` 返回"后一个下标"的 off-by-one）。
+普通列/字面量/参数/算术操作数的绑定改写不变（四轮已实测口径保持）。
+
+守护：`guard_pl_mod_reject.rs` 19→23（分组 COUNT 值、无分组 COUNT
+基数、`OVER (ORDER BY x)` 窗口逐值、变量除数 BIZ-0136 e2e）；
+`mod_zero` 单测 21（unsafe 分流全形态 + 长链线性保持）。
+
+### 已知约束登记（更正）
+
+1. **依赖 DuckDB 对 FROM 派生表外层列引用的非标准宽容**：绑定形态
+   `(SELECT … FROM (SELECT acc AS a, b AS b) t)` 的内层 `SELECT acc, b`
+   可引用外层查询列——标准 SQL 需 LATERAL，实测 DuckDB 1.5.5 接受。
+   内核 pin 1.5.5，升级走 V6 门禁复评。
+2. **聚合/窗口/子查询操作数**（四轮修复后口径）：unsafe 操作数按除数
+   可证明性分流——字面量 0 退化被除数、非零数值/NULL 字面量走内核
+   原生 `%`、其余显式 BIZ-0136；不再"fail-loud 交给内核报错"，而是
+   改写层显式判定。`min(a,b)`/`max(a,b)` 标量多参形态按聚合名误判
+   unsafe（方向只偏拒绝/原生 `%`，不产错误改写），已知取舍。
+3. **窗口规约内的 `%`/`mod()`**（五轮修复 `74bbd15`，更正四轮登记）：
+   `extend_postfix` 粘合 `OVER (…)` 规约时**递归处理规约内容**——
+   规约内 `% 0`/`mod(x,0)` 走纯文本内联折叠（`a % 0` → `a`，无派生表、
+   任何上下文合法）；非零/NULL 字面量除数原样保留（内核 `%` 与 MOD
+   口径在 b≠0/NULL 下一致）；变量/表达式除数在窗口规约内**显式
+   BIZ-0136**（绑定形态 `(SELECT … FROM (SELECT a,b) t)` 在规约内
+   不可用，不得静默回落内核 NULL 语义）。窗口函数本身仍不入派生表
+   （四轮形态保持）。
+
+### 五轮复审阻断：窗口规约内 `% 0` 未改写（修复 `74bbd15`）
+
+- 复现：`SELECT x, SUM(x) OVER (ORDER BY x % 0) FROM wnums` → 参照
+  (1,1),(2,3),(3,6)，旧值 (1,6),(2,6),(3,6)——`extend_postfix` 把
+  `OVER(…)` 整体并入外层操作数后跳过不递归，规约内 `% 0` 未改写走
+  内核 NULL 语义 → ORDER BY 退化为常量。
+- 修复：`mod_zero` 扫描加 `spec` 模式——进入 OVER/FILTER/WITHIN GROUP
+  规约括号域后按上表分流；`rewrite_mod_zero`/`rewrite_mod_zero_mode`
+  贯穿 `spec: bool`。守护：`wnums` 逐值累计和 + 变量除数 BIZ-0136 +
+  `mod()` 形态同口径（`guard_pl_mod_reject.rs`）。
+
+### 六轮复审阻断：mod() 混合链漏改写 + Keyword 主元不识别（修复 `04bf898`）
+
+- **阻断 1（混合链）**：`mod_spans` 命中 `mod()` 后 `i = sp.next` 跳过
+  闭括号，外层 `%` 链漏改写——`mod(x, 2) % 0` 静默走内核 NULL 语义
+  （参照 1,0,1）；`SUM(x) OVER (ORDER BY mod(x, 2) % 0)` 规约内同病
+  （参照 6,2,6，旧值 6,6,6）。修复：`mod(` 后紧跟 `) %` 时改走
+  `chain_span`——`mod(...)` 作为完整左操作数继续参与外层 `%` 链，
+  `operand_of` 递归改写 mod 调用自身；普通表达式与 spec 规约口径
+  同适用，unsafe/字面量分流对新链位置照常生效。
+- **阻断 2（Keyword 主元）**：`concat.rs` 的 `keyword_primary` 只枚举
+  CAST/EXTRACT/TRIM/SUBSTRING/POSITION/OVERLAY/INTERVAL——`COALESCE`
+  等 Keyword 未识别，`(` 参数组被当独立主元 → 派生表注入函数实参，
+  `SELECT coalesce(x, 0) % 0` 产出非法 SQL。修复：通用规则——
+  **Keyword + `(` 即完整主元**（`KEYWORD_NON_CALL` 排除 CASE/EXISTS/
+  INTERVAL 等子句/构造关键字），不再枚举有限函数名。
+- 守护：`mod_zero` 单测 4（混合链普通/spec 两形态 + mod() 作链
+  操作数）+ `guard_pl_mod_reject.rs` e2e 3（`mod(x,2) % 0` → 1,0,1；
+  规约 `ORDER BY mod(x,2) % 0` → 6,2,6；`coalesce(x,0) % 0` → 被除数）；
+  操作数形态矩阵（Zero/NonZero/Null/变量除数 × 普通/规约）逐格钉住。
+
+### 七轮复审阻断：typecast 后缀参与主元边界（修复 `0be5315`）
+
+- **阻断 1（mod() 链边界）**：`mod_call_span` 命中 `mod()` 后只用
+  `match_paren` 后**紧邻**词元判断 `%`——`mod(x, 2)::INTEGER % 0`
+  的 `::TYPE` 类型后缀插在中间即不触发，外层 `% 0` 漏改写走内核
+  NULL（参照 openGauss A=1）。修复：% 判定改用**完整主元边界**
+  ——`maybe_typecast`（`::TYPE[(…)]` 后缀，可连写）+
+  `extend_postfix`（OVER/FILTER/WITHIN GROUP），普通表达式与 spec
+  规约口径同适用。
+- **阻断 2（一元/二元 +/- 误判）**：`is_binary_plus_or_minus` 的
+  "操作数结尾"手工枚举（Ident/QuotedIdent/Integer/Float/RParen）
+  缺 typecast 类型词——`'10000'::INTEGER - (x * 7) % 1000` 的
+  INTEGER 是 Keyword，二元 `-` 被误判一元、`primary_end` 从 `-`
+  起吞成 `%` 左操作数 → 产物 `'10000'::INTEGER (SELECT …)` 缺
+  运算符 KERNEL-0010（参照 9993）。修复：结尾判定改用
+  `can_end_operand`（`concat.rs`，与 `primary_end` 结尾词元同口径，
+  放弃手工枚举）——非 Keyword 词元按可结束表达式集合判定
+  （字面量/参数/标识符/右括号等，运算符/分隔符/左括号不能）；
+  Keyword 按词判定：子句/构造关键字（`KEYWORD_NON_CALL` 同族）
+  不结尾，typecast 类型名/NULL/TRUE/FALSE/CASE…END 的 END 可结尾
+  ——`SELECT -7 % 3` 的 SELECT 仍判一元（回归守护钉住）。
+- **`literal_class` typecast 剥离**：除数分类前剥 `::TYPE[(…)]`
+  后缀与整体包裹括号（单循环交替剥）——`0::int`/`2::int`/
+  `(0)::int` 与字面量同零性，Zero/NonZero/Null 分流对 typecast
+  形态照常适用。（**八轮更正**：剥离口径只适用于 cast 结果与基底
+  同零性的情形；`0.4::INTEGER` 类"cast 后值异号"已由八轮
+  `cast_literal_class` 按类型语义接管，见末节。）
+- 操作数形态矩阵**第 4 版**：`::TYPE` 后缀叠加进全部既有格——
+  mod() 闭括号后（`mod(x,2)::int % 0`）、`%` 两侧操作数
+  （`x::int % 0`、`0 % y::int`）、二元 `+/-` 之前
+  （`'10000'::int - x % 1000`）× Zero/NonZero/Null/变量除数 ×
+  普通/spec 规约。
+- 守护：`guard_pl_mod_reject.rs` 30 例（+2 e2e：
+  `mod(1,2)::integer % 0` → Int(1)；`'10000'::integer - 7 % 1000`
+  → Int(9993)）；`mod_zero` 单测 36（typecast 链边界、literal_class
+  typecast 剥离、binary/unary +/- 边界矩阵）。
+
+### 八轮复审阻断：cast 后零性 + 多词类型名（修复 `6b0da82`）
+
+- **阻断 1（cast 后零性）**：`literal_class` 剥掉 `::TYPE` 后按基底
+  字面量判零——`0.4::INTEGER` 被判 NonZero 走内核 `%`，但整数族
+  cast 实测**四舍五入、半数远离零**（DuckDB 1.5.5/openGauss 同口径：
+  `0.4::int`→0、`0.5::int`→1、`2.5::int`→3、`-0.5::int`→-1，
+  非截断），除数实为 0 → `COUNT(*) % 0.4::INTEGER` 静默 NULL
+  （参照 3）；窗口规约 `x % 0.4::INTEGER` 同病（参照 1,1/2,3/3,6，
+  旧值 6,6,6）。修复：`数值 :: 类型` 按 **cast 后值**分类
+  （`cast_literal_class`，`mod_zero/operand.rs`）——
+  - 整数族（INT/INTEGER/INT2/4/8/SMALLINT/BIGINT/TINYINT）：按 s=0
+    位小数"半数远离零"判零；
+  - DECIMAL/NUMERIC(p,s)：按 s 位小数舍入判零（`DECIMAL(10)`=s0；
+    裸 `DECIMAL` 无参数两侧口径不一 → Other）；
+  - 浮点族（FLOAT/REAL/FLOAT4、DOUBLE/DOUBLE PRECISION/FLOAT8）：
+    保值——值恰为 0 → Zero，|v| ≥ 类型最小正规数保守界
+    （1e-37 / 1e-300）→ NonZero，可能下溢为 0（`1e-50::REAL`）
+    → Other；
+  - NULL 基底 → Null；非数值基底/未知类型/类型名+参数组不能被
+    `type_suffix_at` 整体消费 → **Other**（unsafe/spec 分支
+    显式 BIZ-0136，不静默回落内核 NULL 语义）。
+  零性判定用**十进制精确比较**（`parse_decimal` 尾数 M×10^e 与
+  阈值 coef×10^t 的数字串比较，`cmp_scaled_int`）——不经过 f64，
+  `0.05::decimal(10,1)`=0.1、`0.5::int`=1 等边界值精确可判。
+- **阻断 2（多词类型名）**：`maybe_typecast` 只消费一个类型词——
+  `1::DOUBLE PRECISION % 0` 的 PRECISION（Keyword）留在主元边界
+  外，外层 `% 0` 未改写静默 NULL（参照 1）。修复：类型名消费抽为
+  `type_suffix_at`（`concat.rs`）——首词 + `type_word_continues`
+  已知续词组合（DOUBLE PRECISION / CHARACTER|CHAR [NATIONAL]
+  VARYING / TIMESTAMP|TIME [WITH|WITHOUT] TIME [ZONE]）+
+  `(p[,s])` 参数组；续词只在 (前词,候选词) 命中已知组合时消费，
+  `a::int FROM`/`a::int alias` 的后续词元不误吞。
+- 操作数形态矩阵**第 5 版**：cast 后零性格叠加进全部既有格——
+  整数族舍入边界（0.4/0.5/1.5/-0.4）× DECIMAL 标度（0.04/0.05
+  @s1、0.4@s0、裸 DECIMAL）× 浮点保值/下溢（0.4::DOUBLE、
+  1e-50::REAL）× 多词类型名（DOUBLE PRECISION/CHARACTER VARYING）
+  出现在 mod() 闭括号后、`%` 两侧、聚合/窗口操作数位置。
+- 守护：`guard_pl_mod_reject.rs` 33 例（+3 e2e：`COUNT(*) %
+  0.4::INTEGER` → Int(3)；窗口规约 `x % 0.4::INTEGER` →
+  1,1/2,3/3,6；`(1::DOUBLE PRECISION % 0)::INTEGER` → Int(1)）；
+  `mod_zero` 单测 42（cast 零性分类矩阵 + 多词类型链改写形态）。
+  红→绿实测：修复前 `0.4::INTEGER` 判 NonZero、`DOUBLE PRECISION`
+  只消费 DOUBLE 一词。
+
+### 九轮复审阻断：typemod 合法性 + 上游多词类型核实（修复 `f4e9c61`）
+
+- **阻断（非法 typemod 静默分类）**：`type_suffix_at`/`literal_class`
+  对带参数组的类型名不做合法性判定——`0.4::DECIMAL(0,0)`、
+  `1::BIGINT(10)`、`0.4::DOUBLE PRECISION(10)` 等 openGauss 全部
+  报错的非法 typemod 被静默分类（Zero 会丢弃除数文本、掩盖内核
+  类型错误）。修复：`TypeSuffix.scale` → `params: Option<Vec<i64>>`
+  （参数组存在性与整数序列分开表达，空组/非整数/悬空逗号/重复参数组
+  一律畸形）+ `typemod_legal`（openGauss 口径：DECIMAL/NUMERIC 收
+  `(p[,s])` 1≤p≤1000、0≤s≤p；FLOAT/REAL 收单参 1..=53，p>24 双精度
+  界；其余类型不收参数组）——非法 → `LitClass::Other` → unsafe/spec
+  分流显式 BIZ-0136，不再让 Zero/NonZero 分类作用于非法 cast。
+  FLOAT(p) 保值判定按精度分族（p>24 用双精度下溢界）。
+- **上游边界核实（登记，不动手）**：派单怀疑 `1::DOUBLE PRECISION % 0`
+  在 ogsql-parser 解析失败——实测 `parse_sql`+`format` 对
+  `::DOUBLE PRECISION` **正常往返**（多词类型 SQL 通道 e2e 已绿）；
+  真正的上游边界是 PL **表达式**通道的 `::` cast（归 ENG-0026 既有
+  缺口，与 FR.d 同类）。多词消费逻辑由 `mod_zero` 合成词元单测钉住
+  （`type_suffix_at` 多词+参数组合，不经 ogsql 解析）。
+- 守护：`mod_zero` 单测 47（+5：非法 typemod 矩阵 DECIMAL(0,0)/
+  DECIMAL(1001,0)/DECIMAL(10,11)/BIGINT(10)/DOUBLE PRECISION(10)
+  → Other→BIZ-0136、合法边界 DECIMAL(1000,1000)/FLOAT(53) 保持
+  分类、FLOAT(p>24) 下溢界、合成词元多词类型链）；`guard_pl_
+  mod_reject.rs` 35 例（+2 e2e：`mod(x,2)::DOUBLE PRECISION % 0`
+  混合链、非法 typemod 三例显式拒绝）。红→绿实测：修复前非法
+  typemod 被静默分类。
+
+### 十一轮复审阻断：typemod 剩余 3 格——安全路径总检 + 全族表（修复 `20aeeaa`）
+
+- **根因**：九轮修复只覆盖 `literal_class`（unsafe/spec 分流前的
+  cast 后零性分类）——安全操作数（`7 % 1::BIGINT(10)` 两侧皆安全）
+  不经该函数，非法 typemod 原样嵌进 `(SELECT a, b)` 绑定形态；
+  DuckDB 对多数 typemod 不校验直接静默接受，与 openGauss 语法错误
+  分歧。
+- **修复**：`typemod_legal` 补全类型族表（DECIMAL/NUMERIC/DEC
+  `(p[,s])`、FLOAT `(p)`、字符族 `(n≥1)`、时间族 `(p∈0..=6)`、
+  BIT/VARBIT `(n≥1)` 收参；整数族/DOUBLE PRECISION/REAL/TEXT/DATE
+  等一律不收参数组；`Some(空 vec)`——空组/非整数参数/重复参数组
+  毒化——全族非法）；新增 `typemod_legal_in_text`，`operand_of`
+  对**全部** `%`/`mod()` 操作数做 `::type[(…)]` 总检，非法 →
+  BIZ-0136（先于 unsafe/safe 分流，含被除数侧）。
+- **分层拒绝口径（e2e 实测）**：语法级非法形态（`::DOUBLE
+  PRECISION(10)` 参数组、`T(p)(q)` 重复组）在动态 SQL 通道被
+  ogsql 解析门先拒（BIZ-0061）；语法合法但 openGauss 非法
+  （`::BIGINT(10)` 整型族不收 typemod）解析通过 → 改写层
+  BIZ-0136。
+- **上游限制登记（AGENTS §1 只记录不动手）**：PL 静态通道两种
+  形态在改写层不可达——`::DOUBLE PRECISION(10)` 与 `T(p)(q)` 被
+  ogsql PL 解析截断 `sql_text`（止于非法 `(`，parse error 容忍
+  注册）；SELECT INTO 通道被 `SqlFormatter` 有损规整（参数组丢弃，
+  `DECIMAL(3,1)(3,1)` → `NUMERIC(3, 1)`）。同族既有登记：PL 表达式
+  通道 `::` cast → ENG-0026。
+- 守护：`mod_zero` 单测 48（+1：安全路径非法 typemod 九格 →
+  BIZ-0136 + 合法 typemod 三格不误伤 + literal_class 毒化组
+  →Other）；`guard_pl_mod_reject.rs` 37 例（+2 e2e：SELECT INTO
+  `1::BIGINT(10)`/`1::INT(4)` → BIZ-0136；EXECUTE IMMEDIATE
+  分层口径 BIZ-0061×2 + BIZ-0136×1）。红→绿实测：修复前安全
+  路径产物 `(SELECT x, 1::BIGINT(10))` 原样嵌入绑定形态。
+
+### 十二轮复审核销：矩阵⑦非复现 + ②③上游边界逐格（守护 `654160a`）
+
+- **矩阵⑦（`9 % 0.04::DECIMAL(3, 1)`）不可复现为 NULL**：复审称
+  `20aeeaa` 返回 NULL、`f4e9c61` 返回 9。本仓双 head 实测
+  （#69 `20aeeaa` 与 #70 rebase 后同码）`register+call` 均返回
+  `Decimal(90,38,1)`=9.0；`COUNT(*)` unsafe 格 Int(3)；窗口规约
+  spec 格累计和 1,3,6。分析佐证：`rewrite_mod_zero` 对该输入的
+  产物在两版本间**逐字节一致**（安全路径绑定形态；20aeeaa 唯一
+  行为差是拒绝非法 typemod，`DECIMAL(3,1)` 合法不触发）——代码
+  路径可证等价，疑为复审 harness 环境差异。已补永久守护
+  `should_fold_legal_decimal_typemod_zero_divisor_like_gaussdb`
+  （四格）+ literal_class `(3,1)`/`(3, 1)` → Zero 单测钉住。
+- **②③改写层已全覆盖，上游截断为唯一残余**：`DOUBLE PRECISION`
+  在全族表不收参数组（`_ => false`）、重复参数组毒化空 vec 全族
+  非法、`operand_of` 总检 + unsafe 分支均 BIZ-0136——单测与
+  动态 SQL 通道 e2e 已钉。静态 PL 通道 `::DOUBLE PRECISION(10)`/
+  `T(p)(q)` 被 ogsql PL 解析截断 `sql_text`（止于非法 `(`，
+  `tokens_to_raw_string(start_pos, dml_end_pos)`），SELECT INTO
+  通道被 `SqlFormatter` 有损规整——**改写层不可见属上游有损解析**
+  （AGENTS §1 只记录；`Parser::parse` 的内部 errors 在
+  `register_named_uncached` 不检查，属存量容忍行为，改动面超出
+  本 PR）。建议向 ogsql-parser 上游提 issue：PL DML sql_text 截断
+  + parse error 容忍静默注册。
+- 守护：`guard_pl_mod_reject.rs` 38 例（+1 矩阵⑦四格）、`mod_zero`
+  单测 48；红→绿说明：矩阵⑦守护为先验绿的回归锁（行为本就正确），
+  非修复转绿。
+
+### 十三轮阻断：非法 typemod 词元层总检（修复 `e7ac689`）
+
+- 十二轮两格（`::DOUBLE PRECISION(10)` 多词类型+参数组、
+  `DECIMAL(3,1)(3,1)` 重复参数组）在 PL 静态 `sql_text` 与
+  SELECT INTO formatter 两条通道均被上游有损处理截断，改写层
+  `operand_of`/`literal_class` 不可达——证据在进入 IR 前已销毁。
+- 修复：`gate/dialect.rs` 新增 `reject_illegal_typemod`，与
+  `reject_infix_mod` 同挂点（注册入口原始词元流），复用
+  `typemod_legal_in_tokens` 对 `%`/裸 `mod` 上下文中全部
+  `::type[(…)]` 做全族合法性总检 → BIZ-0136；作用域与 mod_zero
+  改写门一致（仅含 MOD 的候选流才扫描），不扩张拒绝面。
+- 守护：`guard_pl_mod_reject` 40 例（+2 e2e SELECT INTO 两格）、
+  `dialect.rs` 单测 +4（多词+参数组、重复组 unsafe 形态
+  `mod(x,…)`、非 typemod 族带参、合法 typemod/无 MOD 上下文豁免）。
+
+### 十四轮阻断：浮点族除数 int8 解析 + 类型族补全 + gate 收窄（修复 `495fdc2`）
+
+- **浮点除数语义族（openGauss A 容器逐格实测钉函数）**：`int %
+  <DP/REAL>` 除数与数值 `%`、`mod()` 三族互异——DP/REAL 族除数
+  按 int8 解析（round-half-away-from-zero，如 `1.5::DP::BIGINT`=2、
+  `2.5`=2、`-2.5`=-2）后走整数 `%`；rint==0 时结果=被除数
+  （`3 % 0.4::DP`=3）。`mod()` 函数调用显式排除在 rint 解析外
+  （`via_mod_call` → NotFloat，保持数值语义 `mod(3,0.4)`=0.2）。
+  实测锚点：`3%0.4::DP`=3、`3%1.5::DP`=1、`3%2.5::DP`=1、
+  `7%2.5::DP`=1、`5.5%1.5::DP`=1.0、`2%2.5::DP`=0；数值形态
+  `3%0.4`=0.2、`3%1.5`=0、`3%2.5`=0.5。
+  实现：`mod_zero/floatlit.rs` f64 round-trip `M×10^e`（exp10
+  clamp ±400、`!is_finite` → BIZ-0136）；安全路径 Unknown 族
+  acc 发 `CASE WHEN typeof(a) IN (int族) THEN CAST(a AS BIGINT)
+  % rint ELSE a % b END` 分流（`float_dispatch_else`）。
+- **合法类型族补全**：NUMBER/NUMERIC/DEC/DECIMAL 进
+  DECIMAL_CAST_TYPES；VARCHAR2/NVARCHAR2/NATIONAL CHAR VARYING
+  等字符族补入 `typemod_legal`（对照 openGauss A：`1::BIGINT(10)`/
+  `1::INT(4)` 语法错误、`'A'||'1'::NATIONAL CHAR||'B'`=A1B）。
+- **校验范围收窄**：`reject_illegal_typemod` 不再扫全流——新增
+  `mod_operand_regions`（operand.rs）按 `primary_end`/
+  `extend_postfix`/`match_paren` 在词元流定位每个实际 MOD
+  操作数区间，gate 只对区间切片做 typemod 总检。修复误拒：
+  `SELECT 7 % 3` 与 `SELECT 1::NUMBER(10,0)` 共存的例程不再被拒
+  （合法 cast 在 MOD 操作数外不受影响）。
+- **极端指数防护**：floatlit 解析用 `saturating_sub`/`clamp`，
+  `1.0e-9223372036854775808` 类指数不 panic（Overflow →
+  BIZ-0136 显式拒绝）。
+- 文件规模整改：`mod_zero.rs` 拆 `fold.rs`/`floatlit.rs`/
+  `typemod.rs` 子模块（AGENTS §3 单文件 ≤500 行）。
+- 守护：`mod_zero` 单测 ~30 新例（浮点矩阵、类型族、极端指数、
+  operand regions）；`guard_pl_mod_reject` 47 例（+e2e 浮点族
+  `should_resolve_int_percent_float_divisor_like_gaussdb` 等）；
+  `dialect.rs` 收窄守护（MOD 操作数外合法 typemod 不误拒）。
+  红→绿实测：修复前 `3 % 0.4::DP` 走数值 `%` 得 0.2（应为 3）。
+
+### 十五轮阻断：括号包裹浮点 cast 操作数漏 int8 解析（修复 `264dd9e`）
+
+- 复审报告 DP 除数形态系统性 1/10 偏差。本仓对 `::DOUBLE PRECISION`/
+  `::REAL`/`::FLOAT`/`::FLOAT8` 全拼写、SELECT INTO/PL 表达式/EXECUTE
+  IMMEDIATE/窗口规约/WHERE 列表/列操作数（typeof 分派）/set-oriented
+  三模式共 40+ 变体逐一实测，裸形态全部返回容器值（`3 % 0.4::DP`=3、
+  `3 % 1.5::DP`=1、`7 % 0.4::DP`=7、`5 % 1.5::DP`=1、`2 % 2.5::DP`=0、
+  `5.5 % 1.5::DP`=1.0），1/10 读数无法复现；`::DP` 简写在 openGauss
+  与 SpinDuck 均为非法类型名（KERNEL-0010/语法错误），非有效形态。
+- **实测定位到的真实缺口**：整体括号包裹的 cast 操作数
+  `(0.4::DOUBLE PRECISION)`/`((1.5::DOUBLE PRECISION))`——
+  `float_lit_plan`/`literal_family` 在 Typecast 分析前未剥整体括号，
+  尾词元 RParen 越出 `type_suffix_at` 的 `suffix.end` → 判
+  NotFloat/Unknown → 落内核 fmod（`3 % (0.4::DP)` 得 0.2、
+  `3 % (1.5::DP)` 得 0.0，而非 int8 解析的 3/1）。
+- 修复：`floatlit.rs` 两个入口在 sig 过滤后先 `strip_parens`
+  （与 `numeric_literal_parts`/`literal_class` 同口径）——括号
+  不改变值，`(0.4::DP)` 与裸形态完全同口径走 rint/int8 解析。
+- 守护：`mod_zero` 单测 +9（paren 形态 plan/family/rewrite 三层，
+  红→绿实测：修复前 `(0.4::DP)` → NotFloat）；`guard_pl_mod_reject`
+  e2e 矩阵 +7 格（容器参照值逐点对齐）。CLI 端到端复核：paren
+  六格 RETURN 3/1/7/1/1/0 与容器一致。
