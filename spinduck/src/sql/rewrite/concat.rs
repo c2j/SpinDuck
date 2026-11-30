@@ -83,7 +83,7 @@ fn collect_chain(
     }
 }
 
-fn slice(text: &str, toks: &[TokenWithSpan], from: usize, to: usize) -> String {
+pub(super) fn slice(text: &str, toks: &[TokenWithSpan], from: usize, to: usize) -> String {
     let start = toks[from].span.start;
     let end = toks.get(to - 1).map_or(text.len(), |t| t.span.end);
     text[start..end].to_string()
@@ -98,12 +98,12 @@ fn is_concat(tws: Option<&TokenWithSpan>) -> bool {
 }
 
 /// 关键字在原文里的大写文本（不依赖 Keyword 枚举的变体命名）。
-fn word(text: &str, tws: &TokenWithSpan) -> String {
+pub(super) fn word(text: &str, tws: &TokenWithSpan) -> String {
     text[tws.span.start..tws.span.end].to_ascii_uppercase()
 }
 
 /// 从 `i` 起解析一个主元表达式，返回其后一个 token 下标；形态不认识则返回 None。
-fn primary_end(text: &str, toks: &[TokenWithSpan], i: usize) -> Option<usize> {
+pub(super) fn primary_end(text: &str, toks: &[TokenWithSpan], i: usize) -> Option<usize> {
     let tws = toks.get(i)?;
     let j = match &tws.token {
         Token::Integer(_)
@@ -125,7 +125,15 @@ fn primary_end(text: &str, toks: &[TokenWithSpan], i: usize) -> Option<usize> {
         Token::Keyword(_) => keyword_primary(text, toks, i)?,
         _ => return None,
     };
-    maybe_typecast(toks, j)
+    // 十七轮④：数组下标后缀 `[i]`（可链式 `a[1][2]`）并入主元——
+    // `(ARRAY[7])[1] % 0` 的 `[1]` 此前游离成独立词元，`% 0` 未被
+    // 改写静默走内核 NULL。
+    let mut j = maybe_typecast(text, toks, j)?;
+    while matches!(toks.get(j).map(|t| &t.token), Some(Token::LBracket)) {
+        j = match_bracket(toks, j)? + 1;
+        j = maybe_typecast(text, toks, j)?;
+    }
+    Some(j)
 }
 
 /// `a.b.c` 限定名；紧跟 `(` 时为函数调用（含 `f(x)` 的括号配对）。
@@ -146,40 +154,287 @@ fn qualified_name(toks: &[TokenWithSpan], i: usize) -> usize {
     j
 }
 
-/// 主元位置上的关键字形态：常量、`CASE…END`、`CAST(…)` 等括号关键字函数。
+/// 主元位置上的关键字形态：常量、`CASE…END`、以及通用
+/// **Keyword + `(` 调用形态**（六轮复审阻断 2：COALESCE 等 Keyword
+/// 函数名不再枚举——漏认会让 `(` 实参组被当成独立主元、注入派生表
+/// 产生非法 SQL）。排除集是子句/构造关键字：其后的 `(` 不是实参表
+/// （`EXISTS (sub)`、`IN (…)`、`SELECT (…)`、窗口 `OVER (…)` 等）。
 fn keyword_primary(text: &str, toks: &[TokenWithSpan], i: usize) -> Option<usize> {
     let w = word(text, &toks[i]);
     match w.as_str() {
         "NULL" | "TRUE" | "FALSE" => Some(i + 1),
         "CASE" => match_case_end(text, toks, i),
-        "CAST" | "EXTRACT" | "TRIM" | "SUBSTRING" | "POSITION" | "OVERLAY" | "INTERVAL"
-            if matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen)) =>
-        {
+        w if KEYWORD_NON_CALL.contains(&w) => None,
+        _ if matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen)) => {
             match_paren(toks, i + 1)
         }
         _ => None,
     }
 }
 
-/// `::type` 后缀（如 `x::varchar`、`x::decimal(18,2)`）并入主元。
-fn maybe_typecast(toks: &[TokenWithSpan], mut j: usize) -> Option<usize> {
-    while matches!(toks.get(j).map(|t| &t.token), Some(Token::Typecast)) {
-        j += 1;
+/// Keyword + `(` 通用主元规则的排除集：子句/构造关键字——其后的 `(`
+/// 不是函数实参表，按调用形态吞并会把子句边界/谓词构造误判为操作数。
+const KEYWORD_NON_CALL: &[&str] = &[
+    "SELECT",
+    "WITH",
+    "FROM",
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "BY",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "MINUS",
+    "INTERSECT",
+    "EXCEPT",
+    "SET",
+    "VALUES",
+    "INTO",
+    "UPDATE",
+    "DELETE",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "OUTER",
+    "CROSS",
+    "NATURAL",
+    "LATERAL",
+    "ON",
+    "USING",
+    "AS",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "FETCH",
+    "FOR",
+    "WINDOW",
+    "PARTITION",
+    "OVER",
+    "FILTER",
+    "WITHIN",
+    "EXISTS",
+    "IN",
+    "IS",
+    "BETWEEN",
+    "LIKE",
+    "ILIKE",
+    "SIMILAR",
+    "ESCAPE",
+    "AND",
+    "OR",
+    "NOT",
+    "DISTINCT",
+    "ALL",
+    "ANY",
+    "SOME",
+    "ASC",
+    "DESC",
+    "NULLS",
+    "FIRST",
+    "LAST",
+    "ROWS",
+    "RANGE",
+    "GROUPS",
+    "UNBOUNDED",
+    "PRECEDING",
+    "FOLLOWING",
+    "CURRENT",
+    "EXCLUDE",
+    "TIES",
+    "OTHERS",
+    "BOTH",
+    "LEADING",
+    "TRAILING",
+    "COLLATE",
+    "AT",
+    "ZONE",
+    "RETURNING",
+    "CONNECT",
+    "START",
+    "INTERVAL",
+];
+
+/// 多词类型名的续词判定：只在 (前词, 候选词) 命中已知组合时消费——
+/// `DOUBLE PRECISION`/`CHARACTER VARYING`/`NATIONAL CHARACTER
+/// [VARYING]`/`TIMESTAMP|TIME [WITH|WITHOUT] TIME [ZONE]`。
+/// `a::int FROM`/`a::int alias` 的后续词元不在表内，不误吞
+/// （V61 八轮复审阻断 2：`1::DOUBLE PRECISION % 0` 的 PRECISION 曾留在
+/// 主元边界外 → 外层 `% 0` 漏改写静默 NULL）。
+fn type_word_continues(prev: &str, cand: &str) -> bool {
+    matches!(
+        (prev, cand),
+        ("DOUBLE", "PRECISION")
+            | ("CHARACTER", "VARYING")
+            | ("CHAR", "VARYING")
+            | ("NATIONAL", "CHARACTER" | "CHAR")
+            | ("TIMESTAMP", "WITH" | "WITHOUT")
+            | ("TIME", "WITH" | "WITHOUT" | "ZONE")
+            | ("WITH", "TIME")
+            | ("WITHOUT", "TIME")
+    )
+}
+
+/// `::` 类型后缀的解析结果：结束下标 + 归一化类型名 + 可选参数组。
+pub(super) struct TypeSuffix {
+    /// 类型名（含参数组）后的第一个词元下标
+    pub end: usize,
+    /// 归一化大写类型名（多词以空格连接，如 `DOUBLE PRECISION`）
+    pub name: String,
+    /// `(p[,s…])` 参数组：None = 无参数组；Some(vec) = 参数组存在，
+    /// vec 为全部整数字面量参数（空 vec = 空组/含非整数参数——畸形，
+    /// 合法性判定一律按非法处理，见 mod_zero 的 typemod_legal）。
+    pub params: Option<Vec<i64>>,
+}
+
+/// `j`（`::` 之后）起的类型名：`name[(p[,s])]`——首词必须是名字
+/// 词元，续词按 `type_word_continues` 已知组合，参数组为括号配对。
+/// 返回 None = 不是合法类型名（调用方按原文边界处理）。
+pub(super) fn type_suffix_at(
+    text: &str,
+    toks: &[TokenWithSpan],
+    mut j: usize,
+) -> Option<TypeSuffix> {
+    let mut words = Vec::new();
+    let mut params = None;
+    match toks.get(j).map(|t| &t.token) {
+        Some(Token::Ident(_) | Token::QuotedIdent(_) | Token::Keyword(_)) => {
+            words.push(word(text, &toks[j]));
+            j += 1;
+        }
+        _ => return None,
+    }
+    loop {
         match toks.get(j).map(|t| &t.token) {
-            Some(Token::Ident(_)) | Some(Token::QuotedIdent(_)) | Some(Token::Keyword(_)) => {
-                j += 1;
+            Some(Token::LParen) => {
+                let close = match_paren(toks, j)?;
+                // 重复参数组（`T(1)(2)`，非法形态）→ 毒化为空 vec，
+                // 不让第二组"覆盖"第一组造成误分类
+                params = Some(if params.is_some() {
+                    Vec::new()
+                } else {
+                    type_params(toks, j, close)
+                });
+                j = close;
             }
-            _ => return None,
+            Some(Token::Ident(_) | Token::QuotedIdent(_) | Token::Keyword(_)) => {
+                let w = word(text, &toks[j]);
+                if type_word_continues(words.last().map(String::as_str).unwrap_or(""), &w) {
+                    words.push(w);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
         }
-        if matches!(toks.get(j).map(|t| &t.token), Some(Token::LParen)) {
-            j = match_paren(toks, j)?;
+    }
+    Some(TypeSuffix {
+        end: j,
+        name: words.join(" "),
+        params,
+    })
+}
+
+/// `(p[,s…])` 参数组的整数字面量序列：`decimal(10,2)` → `[10, 2]`、
+/// `decimal(10)` → `[10]`。空组、含非整数/非常量参数、悬空逗号等
+/// 畸形形态 → 空 vec（调用方按"参数组存在但不可证"处理）。
+fn type_params(toks: &[TokenWithSpan], open: usize, close: usize) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut expect_int = true;
+    for t in toks
+        .iter()
+        .take(close.saturating_sub(1))
+        .skip(open + 1)
+        .map(|t| &t.token)
+    {
+        if matches!(t, Token::Comment(_) | Token::Hint(_)) {
+            continue;
         }
+        match t {
+            Token::Integer(v) if expect_int => {
+                out.push(*v);
+                expect_int = false;
+            }
+            Token::Comma if !expect_int => expect_int = true,
+            _ => return Vec::new(),
+        }
+    }
+    if expect_int && !out.is_empty() {
+        return Vec::new(); // 尾逗号
+    }
+    out
+}
+
+/// `::type` 后缀（如 `x::varchar`、`x::decimal(18,2)`、`x::double precision`）
+/// 并入主元；多词类型名整体消费（见 `type_suffix_at`）。
+pub(super) fn maybe_typecast(text: &str, toks: &[TokenWithSpan], mut j: usize) -> Option<usize> {
+    while matches!(toks.get(j).map(|t| &t.token), Some(Token::Typecast)) {
+        j = type_suffix_at(text, toks, j + 1)?.end;
     }
     Some(j)
 }
 
+/// 词元是否可能**结尾一个操作数**（一元/二元 `+/-` 判定用，V61 七轮
+/// 阻断 2）。非 Keyword 词元与 `primary_end` 可产出的结尾词元同口径：
+/// 字面量/参数/标识符/右括号/右中括号能结尾；运算符/分隔符/左括号/
+/// Star（`a *` 是乘号不是 `t.*` 结尾）/Eof/注释不能。
+/// Keyword 按词判定：子句/构造关键字（`KEYWORD_NON_CALL` 同族）不能
+/// 结尾；typecast 类型名（INTEGER/VARCHAR/…）、NULL/TRUE/FALSE、
+/// CASE…END 的 END 可以——`'10000'::INTEGER - …` 的类型词是 Keyword，
+/// 旧手工枚举漏认会把二元 `-` 误判一元吞进 % 左操作数（产物缺运算符
+/// → KERNEL-0010）；`SELECT -7 % 3` 的 SELECT 则必须仍判一元。
+pub(super) fn can_end_operand(text: &str, tws: &TokenWithSpan) -> bool {
+    if let Token::Keyword(_) = &tws.token {
+        let w = word(text, tws);
+        return w == "END" || !KEYWORD_NON_CALL.contains(&w.as_str());
+    }
+    !matches!(
+        &tws.token,
+        Token::Eof
+            | Token::Op(_)
+            | Token::OpLe
+            | Token::OpNe
+            | Token::OpShiftL
+            | Token::OpGe
+            | Token::OpShiftR
+            | Token::OpArrow
+            | Token::OpJsonArrow
+            | Token::OpNe2
+            | Token::OpDblBang
+            | Token::OpConcat
+            | Token::Typecast
+            | Token::DotDot
+            | Token::ColonEquals
+            | Token::ParamEquals
+            | Token::PlusJoin
+            | Token::LParen
+            | Token::LBracket
+            | Token::Comma
+            | Token::Semicolon
+            | Token::Colon
+            | Token::Dot
+            | Token::Plus
+            | Token::Minus
+            | Token::Star
+            | Token::Slash
+            | Token::Percent
+            | Token::Caret
+            | Token::Lt
+            | Token::Gt
+            | Token::Eq
+            | Token::At
+            | Token::Comment(_)
+            | Token::Hint(_)
+    )
+}
+
 /// 括号配对：`open` 处为 `(`，返回匹配 `)` 的**后一个**下标。
-fn match_paren(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
+pub(super) fn match_paren(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
     let mut depth = 0i32;
     let mut k = open;
     while k < toks.len() {
@@ -189,6 +444,26 @@ fn match_paren(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
                 depth -= 1;
                 if depth == 0 {
                     return Some(k + 1);
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 中括号配对：`open` 处为 `[`，返回匹配 `]` 的**后一个**下标。
+fn match_bracket(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut k = open;
+    while k < toks.len() {
+        match toks[k].token {
+            Token::LBracket => depth += 1,
+            Token::RBracket => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
                 }
             }
             _ => {}
@@ -217,7 +492,7 @@ fn match_case_end(text: &str, toks: &[TokenWithSpan], start: usize) -> Option<us
 }
 
 /// 原文切片替换（与 `patterns.rs` 同口径；区间须升序不重叠）。
-fn splice(text: &str, spans: &[Span]) -> String {
+pub(super) fn splice(text: &str, spans: &[Span]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for (s, e, rep) in spans {
@@ -297,10 +572,39 @@ mod tests {
     }
 
     #[test]
+    fn should_consume_national_char_multiword_type_suffix() {
+        // 十六轮⑥：`NATIONAL CHAR` 多词类型名整体消费——旧实现只认
+        // NATIONAL CHARACTER，`CHAR` 留在主元边界外把链拆断
+        // （`'A' || '1'::NATIONAL CHAR || 'B'` 参照 A1B）。
+        assert_eq!(
+            rewrite_concat("SELECT 'A' || '1'::NATIONAL CHAR || 'B'"),
+            "SELECT concat('A', '1'::NATIONAL CHAR, 'B')"
+        );
+        assert_eq!(
+            rewrite_concat("SELECT 'A' || '1'::NATIONAL CHAR VARYING || 'B'"),
+            "SELECT concat('A', '1'::NATIONAL CHAR VARYING, 'B')"
+        );
+    }
+
+    #[test]
     fn should_fold_numeric_concat_operands_into_concat() {
         assert_eq!(
             rewrite_concat("SELECT 1 || 2 FROM t"),
             "SELECT concat(1, 2) FROM t"
+        );
+    }
+}
+
+#[cfg(test)]
+mod keyword_primary_tests {
+    use super::*;
+
+    #[test]
+    fn should_treat_keyword_call_as_concat_operand() {
+        // Keyword+LParen 通用主元：COALESCE 等 Keyword 函数名不再枚举
+        assert_eq!(
+            rewrite_concat("SELECT coalesce(a, b) || 'x' FROM t"),
+            "SELECT concat(coalesce(a, b), 'x') FROM t"
         );
     }
 }
