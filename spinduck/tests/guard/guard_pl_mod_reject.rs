@@ -1139,7 +1139,7 @@ fn should_lock_result_typeof_column_operand_float_divisor() {
     // typeof 分派必须单表达式定型，无法按行给出不同结果类型。
     // 此处以 typeof() 断言**锁定当前可观察行为**并显式登记分歧，
     // 防止后续改动静默改变类型面。
-    let mut eng = engine();
+    let eng = engine();
     for sql in [
         "CREATE TABLE t_ty(x INTEGER)",
         "INSERT INTO t_ty VALUES (3)",

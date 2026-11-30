@@ -843,9 +843,9 @@ fn should_reject_numeric_literal_out_of_gauss_range() {
         float_lit_plan("1.0e-1000::DOUBLE PRECISION"),
         FloatLitPlan::Underflow
     );
-    assert_eq!(float_token_out_of_range_pub("1.0e1000"), false);
-    assert_eq!(float_token_out_of_range_pub("1.0e1001"), true);
-    assert_eq!(float_token_out_of_range_pub("1.0e-1001"), true);
+    assert!(!float_token_out_of_range_pub("1.0e1000"));
+    assert!(float_token_out_of_range_pub("1.0e1001"));
+    assert!(float_token_out_of_range_pub("1.0e-1001"));
 }
 
 #[test]

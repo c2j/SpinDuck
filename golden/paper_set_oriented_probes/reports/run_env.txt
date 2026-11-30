@@ -1,5 +1,5 @@
 spinduck=spinduck 0.4.0
-git_head=5500f51f39ebf9a342bff5da04ad30cb7b6ee3aa
-git_dirty_src=6
-date=2026-11-29T22:18:23Z
+git_head=6e821d9cc1c0ce6ef3cfd9623a4100bcdf079d80
+git_dirty_src=1
+date=2026-11-30T00:20:14Z
 projects=main,tpch
