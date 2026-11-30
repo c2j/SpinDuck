@@ -47,6 +47,9 @@ pub(super) fn typemod_legal(name: &str, params: Option<&[i64]>) -> bool {
         "CHARACTER" | "CHAR" | "BPCHAR" | "NCHAR" | "NATIONAL CHARACTER" => {
             matches!(p, [n] if *n >= 1)
         }
+        // 十七轮⑤：openGauss 对 p>6 是 WARNING 截断到 6（参照
+        // `TIME '12:00'::TIME(7)` 返回 7 + 警告），不是语法错误——
+        // 负精度仍非法。
         "TIME"
         | "TIMETZ"
         | "TIME WITH TIME ZONE"
@@ -54,10 +57,68 @@ pub(super) fn typemod_legal(name: &str, params: Option<&[i64]>) -> bool {
         | "TIMESTAMP"
         | "TIMESTAMPTZ"
         | "TIMESTAMP WITH TIME ZONE"
-        | "TIMESTAMP WITHOUT TIME ZONE" => matches!(p, [prec] if (0..=6).contains(prec)),
+        | "TIMESTAMP WITHOUT TIME ZONE" => matches!(p, [prec] if *prec >= 0),
         "BIT" | "BIT VARYING" | "VARBIT" => matches!(p, [n] if *n >= 1),
         _ => false,
     }
+}
+
+/// 时间族类型名（与 typemod_legal 时间臂同集）。
+const TIME_TYPE_NAMES: &[&str] = &[
+    "TIME",
+    "TIMETZ",
+    "TIME WITH TIME ZONE",
+    "TIME WITHOUT TIME ZONE",
+    "TIMESTAMP",
+    "TIMESTAMPTZ",
+    "TIMESTAMP WITH TIME ZONE",
+    "TIMESTAMP WITHOUT TIME ZONE",
+];
+
+/// 十七轮⑤：openGauss 对时间族 `p>6` WARNING 截断到 6（合法语法，
+/// bare `TIME`/`TIMESTAMP` 默认精度即 6，值语义一致）；但 DuckDB
+/// 内核 TIME/TIMESTAMP **不接受任何参数组**（Binder Error）——
+/// 改写层把 `::TIME(7)`/`::TIMESTAMP(9)` 的参数组剥除归一为裸类型。
+/// 仅处理 p>6：p≤6 的精度截断语义 DuckDB 无法表达，维持原样交内核。
+pub(super) fn strip_truncated_time_typemod(text: &str) -> String {
+    let Ok(toks) = Tokenizer::new(text).tokenize() else {
+        return text.to_string();
+    };
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    for (i, tws) in toks.iter().enumerate() {
+        if !matches!(tws.token, Token::Typecast) {
+            continue;
+        }
+        let Some(s) = type_suffix_at(text, &toks, i + 1) else {
+            continue;
+        };
+        if !TIME_TYPE_NAMES.contains(&s.name.as_str()) {
+            continue;
+        }
+        if !matches!(s.params.as_deref(), Some([p]) if *p > 6) {
+            continue;
+        }
+        // 参数组 `(p)` 的词元区间：suffix 内首个 LParen 到其配对 RParen
+        for k in (i + 1)..s.end {
+            if matches!(toks[k].token, Token::LParen) {
+                if let Some(c) = match_paren(&toks, k) {
+                    cuts.push((toks[k].span.start, toks[c - 1].span.end));
+                }
+                break;
+            }
+        }
+    }
+    if cuts.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    for (s, e) in cuts {
+        out.push_str(&text[pos..s]);
+        pos = e;
+    }
+    out.push_str(&text[pos..]);
+    out
 }
 
 /// 操作数文本内全部 `::type[(…)]` 后缀的 typemod 合法性总检

@@ -258,6 +258,18 @@ pub fn apply_ast_transforms(text: &str) -> Result<String, EngineError> {
                         }
                         None => inner_expr.to_string(),
                     };
+                    // 十七轮⑤：`to_char(TIME …)` —— DuckDB strftime 不收
+                    // TIME 型（仅 DATE/TIMESTAMP），openGauss TIME(p>6)
+                    // 截断到 6 后仍按时间值格式化；`::time` 结尾的实参
+                    // 先 VARCHAR 化（`HH:MM:SS[.f]`）剥小数秒后 strptime
+                    // 回 TIMESTAMP 再交 strftime。
+                    let inner = if inner.to_ascii_lowercase().trim_end().ends_with("::time") {
+                        format!(
+                            "strptime(regexp_replace(CAST({inner} AS VARCHAR), '\\.\\d+$', ''), '%H:%M:%S')"
+                        )
+                    } else {
+                        inner
+                    };
                     format!("strftime({}, '{}')", inner, requote(&fmt_out))
                 }
             }

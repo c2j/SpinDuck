@@ -125,7 +125,15 @@ pub(super) fn primary_end(text: &str, toks: &[TokenWithSpan], i: usize) -> Optio
         Token::Keyword(_) => keyword_primary(text, toks, i)?,
         _ => return None,
     };
-    maybe_typecast(text, toks, j)
+    // 十七轮④：数组下标后缀 `[i]`（可链式 `a[1][2]`）并入主元——
+    // `(ARRAY[7])[1] % 0` 的 `[1]` 此前游离成独立词元，`% 0` 未被
+    // 改写静默走内核 NULL。
+    let mut j = maybe_typecast(text, toks, j)?;
+    while matches!(toks.get(j).map(|t| &t.token), Some(Token::LBracket)) {
+        j = match_bracket(toks, j)? + 1;
+        j = maybe_typecast(text, toks, j)?;
+    }
+    Some(j)
 }
 
 /// `a.b.c` 限定名；紧跟 `(` 时为函数调用（含 `f(x)` 的括号配对）。
@@ -436,6 +444,26 @@ pub(super) fn match_paren(toks: &[TokenWithSpan], open: usize) -> Option<usize> 
                 depth -= 1;
                 if depth == 0 {
                     return Some(k + 1);
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 中括号配对：`open` 处为 `[`，返回匹配 `]` 的**后一个**下标。
+fn match_bracket(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut k = open;
+    while k < toks.len() {
+        match toks[k].token {
+            Token::LBracket => depth += 1,
+            Token::RBracket => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
                 }
             }
             _ => {}

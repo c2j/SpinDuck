@@ -34,12 +34,23 @@ fn should_keep_nonzero_cases_semantics() {
     );
 }
 
+/// 运行期族分派单层绑定形态（十七轮①：非字面量/浮点可能除数）。
+fn bound_rt(a: &str, b: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN __sp_mod_b = 0 THEN __sp_mod_a \
+         ELSE {} END \
+         FROM (SELECT {a} AS __sp_mod_a, {b} AS __sp_mod_b) AS __sp_mod_t)",
+        fold::runtime_dispatch_else("__sp_mod_a", "__sp_mod_b")
+    )
+}
+
 #[test]
 fn should_fold_chains_left_associative() {
-    // ((a % b) % c)：内层先绑定，外层把内层整体作为左操作数再绑定一次
-    let inner = bound("a", "b");
+    // ((a % b) % c)：内层先绑定，外层把内层整体作为左操作数再绑定一次；
+    // b/c 为不可证族列 → 各层走运行期 typeof 分派（十七轮①）
+    let inner = bound_rt("a", "b");
     let got = rewrite_mod_zero("SELECT a % b % c").unwrap();
-    assert_eq!(got, format!("SELECT {}", bound(&inner, "c")));
+    assert_eq!(got, format!("SELECT {}", bound_rt(&inner, "c")));
 }
 
 #[test]
@@ -769,9 +780,13 @@ fn should_classify_count_family_only_for_bare_aggregate() {
 
 #[test]
 fn should_reject_float_divisor_rint_out_of_int8() {
-    // rint 超 int8（openGauss 报 integer out of range）→ BIZ-0136
-    let err = rewrite_mod_zero("SELECT x % 1e300::DOUBLE PRECISION").unwrap_err();
+    // rint 超 int8 且 acc 整数族（openGauss 报 integer out of range）→ BIZ-0136；
+    // acc 族不可证时改走运行期 typeof 分派（十七轮③：int 行 CAST 溢出
+    // 自然报错、浮点行 fmod，与参照一致）
+    let err = rewrite_mod_zero("SELECT 3 % 1e300::DOUBLE PRECISION").unwrap_err();
     assert_eq!(err.code.0, "BIZ-0136");
+    let ok = rewrite_mod_zero("SELECT x % 1e300::DOUBLE PRECISION").unwrap();
+    assert!(ok.contains("typeof(__sp_mod_a)"), "{ok}");
 }
 
 // ── 十四轮复审①：合法类型族补全（NUMBER/DEC/VARCHAR2/NVARCHAR2）──

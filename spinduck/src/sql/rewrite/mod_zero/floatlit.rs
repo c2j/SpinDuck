@@ -259,15 +259,23 @@ pub(crate) fn aggregate_family(text: &str) -> OperandFamily {
     let Some(&first) = sig.first() else {
         return Unknown;
     };
-    let is_count = match &toks[first].token {
-        Token::Ident(s) => s.eq_ignore_ascii_case("count"),
-        Token::Keyword(_) => {
-            text[toks[first].span.start..toks[first].span.end].eq_ignore_ascii_case("count")
+    // 十七轮②：`"count"(*)` 引号聚合名同样是聚合调用——QuotedIdent
+    // 此前漏判 → unsafe 判定与族判定双漏，聚合被移入无 FROM 派生表。
+    // 引号名大小写敏感：只有小写规范拼写才命中聚合（`"COUNT"` 在
+    // openGauss 是不存在的函数名，不得按聚合处理）。
+    let agg = match &toks[first].token {
+        Token::Ident(s) => s.to_ascii_uppercase(),
+        Token::QuotedIdent(s) if s.chars().all(|c| c.is_ascii_lowercase()) => {
+            s.to_ascii_uppercase()
         }
-        _ => false,
+        Token::QuotedIdent(_) => return Unknown,
+        Token::Keyword(_) => {
+            text[toks[first].span.start..toks[first].span.end].to_ascii_uppercase()
+        }
+        _ => return Unknown,
     };
-    if !is_count {
-        return Unknown;
+    if agg != "COUNT" {
+        return aggregate_arg_family(text, &toks, sig, &agg);
     }
     let Some(&lp) = sig.get(1) else {
         return Unknown;
@@ -288,6 +296,60 @@ pub(crate) fn aggregate_family(text: &str) -> OperandFamily {
         Some(&last) if j > last => Int,
         _ => Unknown,
     }
+}
+
+/// 十七轮⑥：`SUM`/`MIN`/`MAX` 的**整数字面量实参**可证整数族
+/// （`SUM(1)`→bigint、`MIN(1)`/`MAX(1)`→同型 int）；其余聚合与
+/// 非字面量/小数实参返回类型依赖上下文 → Unknown。
+fn aggregate_arg_family(
+    text: &str,
+    toks: &[ogsql_parser::token::TokenWithSpan],
+    sig: &[usize],
+    agg: &str,
+) -> OperandFamily {
+    use OperandFamily::*;
+    if !matches!(agg, "SUM" | "MIN" | "MAX") {
+        return Unknown;
+    }
+    let Some(&lp) = sig.get(1) else {
+        return Unknown;
+    };
+    if !matches!(toks[lp].token, Token::LParen) {
+        return Unknown;
+    }
+    let Some(close) = match_paren(toks, lp) else {
+        return Unknown;
+    };
+    // 实参区间须为单个整数字面量（可带符号/括号）：`SUM(1)`/`MIN(-2)`
+    if close < lp + 3 {
+        return Unknown;
+    }
+    let inner = &text[toks[lp + 1].span.start..toks[close - 2].span.end];
+    if literal_family(inner) != OperandFamily::Int {
+        return Unknown;
+    }
+    let j = extend_postfix(text, toks, close);
+    match sig.last() {
+        Some(&last) if j > last => Int,
+        _ => Unknown,
+    }
+}
+
+/// 操作数文本是否含浮点族 `::` cast 后缀（REAL/FLOAT/DOUBLE 族，
+/// 不含 DECIMAL/NUMERIC）——十七轮①：`'1.5'::DP`、`x::DP` 这类
+/// 非字面量值无法静态 rint，但运行期类型族确定为浮点，须走
+/// typeof 分派而非内核原生 `%`。
+pub(crate) fn has_float_cast(text: &str) -> bool {
+    let Ok(toks) = Tokenizer::new(text).tokenize() else {
+        return false;
+    };
+    toks.iter().enumerate().any(|(i, tws)| {
+        matches!(tws.token, Token::Typecast)
+            && type_suffix_at(text, &toks, i + 1).is_some_and(|s| {
+                REAL_CAST_TYPES.contains(&s.name.as_str())
+                    || DOUBLE_CAST_TYPES.contains(&s.name.as_str())
+            })
+    })
 }
 
 /// 类型名 → 操作数族：整数族 / 非整数族 / 不可证。

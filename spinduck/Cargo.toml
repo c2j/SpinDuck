@@ -129,6 +129,14 @@ name = "guard_pl_mod_reject"
 path = "tests/guard/guard_pl_mod_reject.rs"
 
 [[test]]
+name = "guard_pl_mod_typemod"
+path = "tests/guard/guard_pl_mod_typemod.rs"
+
+[[test]]
+name = "guard_pl_mod_float"
+path = "tests/guard/guard_pl_mod_float.rs"
+
+[[test]]
 name = "guard_set_oriented_expr"
 path = "tests/guard/guard_set_oriented_expr.rs"
 

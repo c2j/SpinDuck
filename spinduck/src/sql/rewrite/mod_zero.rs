@@ -32,10 +32,11 @@ use super::concat::{can_end_operand, match_paren, maybe_typecast, primary_end, s
 mod floatlit;
 mod fold;
 mod operand;
+mod operand_cast;
 mod typemod;
 
 pub(crate) use floatlit::{
-    aggregate_family, float_lit_plan, literal_family, FloatLitPlan, OperandFamily,
+    aggregate_family, float_lit_plan, has_float_cast, literal_family, FloatLitPlan, OperandFamily,
 };
 use fold::fold;
 use operand::extend_postfix;
@@ -231,11 +232,16 @@ fn operand_of(
     spec: bool,
 ) -> Result<Operand, EngineError> {
     let orig = slice(text, toks, from, to);
+    // 十七轮⑤：时间族 p>6 在参照侧 WARNING 截断到 6（合法）——
+    // 归一为裸 `::TIME`/`::TIMESTAMP`（DuckDB 不收时间参数组，
+    // bare 类型默认精度 6 与截断后语义一致）。
+    let orig = typemod::strip_truncated_time_typemod(&orig);
+    let orig = orig.as_str();
     // 十一轮复审：非法 typemod（不收参数组的类型带参、重复参数组、
     // 越界参数）在任何分流前显式拒绝——安全路径会把操作数原样嵌进
     // 绑定形态，DuckDB 对多数 typemod 不校验 → 与 openGauss 语法错误
     // 静默分歧。
-    if !typemod_legal_in_text(&orig) {
+    if !typemod_legal_in_text(orig) {
         return Err(EngineError::business(
             136,
             "MOD zero-guard: illegal type modifier in operand",
@@ -245,13 +251,13 @@ fn operand_of(
     // 小数位 >16383）在参照侧是语法/溢出错误——显式拒绝，不静默按
     // 零值分类或原生路径放行（`1.0e-9223372036854775808` 旧实现经
     // saturating 下溢被当成 0 → 零模返回被除数）。
-    if operand::has_out_of_range_float(&orig) {
+    if operand::has_out_of_range_float(orig) {
         return Err(EngineError::business(
             136,
             "MOD zero-guard: numeric literal out of range",
         ));
     }
-    let unsafe_ctx = operand_unsafe(&orig);
+    let unsafe_ctx = operand_unsafe(orig);
     Ok(Operand {
         text: rewrite_mod_zero_mode(orig.trim(), spec)?,
         unsafe_ctx,
