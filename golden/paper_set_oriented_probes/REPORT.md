@@ -1,7 +1,7 @@
 # 论文探针差距报告
 
 > 被测：`spinduck 0.4.0`，分支 `fix/sql-name-resolution-and-date-bind`（#70；权威 head/dirty 值见
-> `reports/run_env.txt`——2026-11-29 复跑为 `6569315`、`spinduck/src` 无未提交改动）。
+> `reports/run_env.txt`——2026-11-30 复跑为 `e39bcfe`、`spinduck/src` 无未提交改动）。
 > 复现：`bash run_probes.sh`（约 3 分钟）；原始产物在 `reports/`，汇总数字在 `reports/summary.txt`。
 > 面向决策的汇总版（含逐篇论文的可行性与价值评估）：`docs/performance-optimization/docs/spinduck-set-oriented-gap-report.md`。
 > 口径见 [README.md](README.md)——**等价性基准是 Off 自己**，没有 GaussDB 参照侧；Off 本身对不对另看参照列与期望列。
