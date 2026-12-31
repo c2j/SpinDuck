@@ -72,9 +72,17 @@ pub(crate) fn cmd_sync(cmd: Command) -> SyncParts {
     }
 }
 
-/// GaussDB 连接参数来自环境变量（避免命令行泄露口令，§10.4）。
 #[cfg(feature = "gauss")]
-fn open_gauss() -> Result<crate::io::GaussConn, EngineError> {
+struct GaussEnv {
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    dbname: String,
+}
+
+#[cfg(feature = "gauss")]
+fn read_gauss_env() -> Result<GaussEnv, EngineError> {
     let host = std::env::var("SPINDUCK_OG_HOST")
         .map_err(|_| EngineError::env(14, "SPINDUCK_OG_HOST is required".to_string()))?;
     let port: u16 = std::env::var("SPINDUCK_OG_PORT")
@@ -85,7 +93,20 @@ fn open_gauss() -> Result<crate::io::GaussConn, EngineError> {
     let password = std::env::var("SPINDUCK_OG_PASSWORD")
         .map_err(|_| EngineError::env(14, "SPINDUCK_OG_PASSWORD is required".to_string()))?;
     let dbname = std::env::var("SPINDUCK_OG_DB").unwrap_or_else(|_| "postgres".to_string());
-    crate::io::GaussConn::connect_parts(&host, port, &user, &password, &dbname)
+    Ok(GaussEnv {
+        host,
+        port,
+        user,
+        password,
+        dbname,
+    })
+}
+
+/// GaussDB 连接参数来自环境变量（避免命令行泄露口令，§10.4）。
+#[cfg(feature = "gauss")]
+fn open_gauss() -> Result<crate::io::GaussConn, EngineError> {
+    let env = read_gauss_env()?;
+    crate::io::GaussConn::connect_parts(&env.host, env.port, &env.user, &env.password, &env.dbname)
 }
 
 /// 临时 CSV 落盘目录（#19）：与目标库同目录（失败诊断现场自包含，设计 §7）。
@@ -125,13 +146,53 @@ fn report_one(
     Ok(item.1.is_err())
 }
 
+/// 发现项目声明（`spinduck.toml` 或运行态 `conf/spinduck.runtime.toml`）中的
+/// 每表显式物化通道（design §3.3）：先从 `--db` 所在目录向上查，未命中再退到 `cwd`。
+/// 命中声明但解析失败（如非法 `mode`）时显式 fail-loud，不静默忽略。
+#[cfg(feature = "gauss")]
+fn project_materialize_modes(
+    db: &Path,
+) -> Result<std::collections::BTreeMap<String, crate::io::MaterializeMode>, EngineError> {
+    let cwd = std::env::current_dir().ok();
+    project_materialize_modes_from(db, cwd.as_deref())
+}
+
+#[cfg(feature = "gauss")]
+fn project_materialize_modes_from(
+    db: &Path,
+    cwd: Option<&Path>,
+) -> Result<std::collections::BTreeMap<String, crate::io::MaterializeMode>, EngineError> {
+    let workdir = materialize_workdir(db);
+    let db_dir = if workdir.is_absolute() {
+        workdir
+    } else if let Some(base) = cwd {
+        base.join(workdir)
+    } else {
+        workdir
+    };
+    if let Some(project) = crate::project::ProjectConfig::discover_strict(&db_dir)? {
+        return Ok(project.materialize_modes());
+    }
+    if let Some(base) = cwd {
+        if base != db_dir {
+            if let Some(project) = crate::project::ProjectConfig::discover_strict(base)? {
+                return Ok(project.materialize_modes());
+            }
+        }
+    }
+    Ok(std::collections::BTreeMap::new())
+}
+
 #[cfg(feature = "gauss")]
 pub(super) fn materialize_cmd(
     parts: MaterializeParts,
     out: &mut dyn Write,
 ) -> Result<i32, EngineError> {
+    // 顺序契约：项目配置与 GaussDB env 校验先于 DuckDB open——非法 mode 或缺 env 时不落空库。
+    let modes = project_materialize_modes(&parts.db)?;
+    let _ = read_gauss_env()?;
     let duck = crate::sql::DuckExecutor::open(&parts.db.to_string_lossy())?;
-    materialize_with_executor(&parts, &duck, out)
+    materialize_with_executor_and_modes(&parts, &duck, &modes, out)
 }
 
 /// batch 共享连接入口：DuckDB 连接由调用方池化提供（GaussDB 连接仍逐步新建，
@@ -142,16 +203,39 @@ pub(crate) fn materialize_with_executor(
     duck: &crate::sql::DuckExecutor,
     out: &mut dyn Write,
 ) -> Result<i32, EngineError> {
+    let modes = project_materialize_modes(&parts.db)?;
+    materialize_with_executor_and_modes(parts, duck, &modes, out)
+}
+
+#[cfg(feature = "gauss")]
+fn materialize_with_executor_and_modes(
+    parts: &MaterializeParts,
+    duck: &crate::sql::DuckExecutor,
+    modes: &std::collections::BTreeMap<String, crate::io::MaterializeMode>,
+    out: &mut dyn Write,
+) -> Result<i32, EngineError> {
     let workdir = materialize_workdir(&parts.db);
     if let [table] = parts.tables.as_slice() {
-        // 单表形态：与 V26 语义逐字一致（允许 --where）
+        // 单表形态：与 V26 语义逐字一致（允许 --where）；命中项目显式逃生门则直走 INSERT
+        let mode = modes
+            .get(&table.to_ascii_lowercase())
+            .copied()
+            .unwrap_or_default();
         let mut og = open_gauss()?;
-        let outcome = og.materialize(duck, table, parts.where_clause.as_deref(), &workdir)?;
+        let outcome = og.materialize_with_options(
+            duck,
+            table,
+            crate::io::MaterializeOptions {
+                where_clause: parts.where_clause.as_deref(),
+                workdir: &workdir,
+                mode,
+            },
+        )?;
         warn_degraded(table, outcome.degraded.as_deref());
         writeln!(out, "MATERIALIZE {} rows={}", table, outcome.rows).map_err(io_err)?;
         return Ok(EXIT_OK);
     }
-    materialize_multi(parts, duck, &workdir, out)
+    materialize_multi(parts, duck, &workdir, modes, out)
 }
 
 /// 多表形态（V27 §3.6）：--jobs 个工作线程，每线程独立 GaussDB 连接 + 独立
@@ -163,6 +247,7 @@ fn materialize_multi(
     parts: &MaterializeParts,
     duck: &crate::sql::DuckExecutor,
     workdir: &Path,
+    modes: &std::collections::BTreeMap<String, crate::io::MaterializeMode>,
     out: &mut dyn Write,
 ) -> Result<i32, EngineError> {
     let executors = (0..parts.tables.len())
@@ -181,6 +266,7 @@ fn materialize_multi(
             jobs: parts.jobs.unwrap_or(4),
             tables: parts.tables.clone(),
             workdir,
+            modes: modes.clone(),
         },
         open_gauss,
         executors,
@@ -380,5 +466,52 @@ mod tests {
     fn should_fall_back_to_cwd_when_db_has_no_parent() {
         let db = std::path::Path::new("/");
         assert_eq!(materialize_workdir(db), std::path::PathBuf::from("."));
+    }
+
+    #[test]
+    fn should_discover_per_table_materialize_modes_from_project_and_runtime_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("spinduck.toml"),
+            "[project]\nname = \"p\"\n\n[[io.materialize]]\ntable = \"MID_ESC\"\nmode = \"insert_batch\"\n",
+        )
+        .unwrap();
+        let db = root.join("run/work.duckdb");
+        let modes = project_materialize_modes_from(&db, None).expect("应发现项目配置");
+        assert_eq!(modes.get("mid_esc"), Some(&MaterializeMode::InsertBatch));
+
+        // 同步到运行态目录后，仅凭 conf/spinduck.runtime.toml 同样发现每表模式
+        let proj = crate::project::ProjectConfig::load(root).unwrap();
+        crate::project::sync_runtime_manifest(&proj).unwrap();
+        let rt_db = root.join(".spinduck/data/work.duckdb");
+        let rt_modes = project_materialize_modes_from(&rt_db, None).expect("运行态快照应发现配置");
+        assert_eq!(rt_modes.get("mid_esc"), Some(&MaterializeMode::InsertBatch));
+
+        // --db 落在项目外时退回 cwd 发现项目声明
+        let outside = tempfile::tempdir().unwrap();
+        let ext_db = outside.path().join("ext.duckdb");
+        let cwd_modes =
+            project_materialize_modes_from(&ext_db, Some(root)).expect("cwd 兜底应发现配置");
+        assert_eq!(
+            cwd_modes.get("mid_esc"),
+            Some(&MaterializeMode::InsertBatch)
+        );
+    }
+
+    #[test]
+    fn should_fail_loud_when_discovered_project_has_invalid_materialize_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("spinduck.toml"),
+            "[project]\nname = \"p\"\n\n[[io.materialize]]\ntable = \"t_bad\"\nmode = \"bogus\"\n",
+        )
+        .unwrap();
+        let db = root.join("work.duckdb");
+        let err = project_materialize_modes_from(&db, None)
+            .expect_err("非法 mode 必须在发现阶段 fail-loud");
+        assert_eq!(err.code.to_string(), "ENV-0030");
+        assert!(err.message.contains("bogus"), "{}", err.message);
     }
 }

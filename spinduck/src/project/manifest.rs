@@ -39,6 +39,27 @@ fn loop_parallel_manifest_value(cfg: &crate::ir::loop_parallel::LoopParallelConf
     t.into()
 }
 
+/// `[io].materialize` 的快照形态：按表名与规范 mode 名数组输出，供运行态目录恢复逃生门配置。
+fn io_manifest_value(project: &ProjectConfig) -> toml::Value {
+    let mut io = toml::value::Table::new();
+    io.insert(
+        "materialize".into(),
+        toml::Value::Array(
+            project
+                .materialize
+                .iter()
+                .map(|m| {
+                    let mut t = toml::value::Table::new();
+                    t.insert("table".into(), m.table.clone().into());
+                    t.insert("mode".into(), m.mode.as_str().into());
+                    toml::Value::Table(t)
+                })
+                .collect(),
+        ),
+    );
+    io.into()
+}
+
 /// 生成快照文本（唯一序列化口径：由 [`sync_runtime_manifest`] 落盘）。
 pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
     let mut doc = toml::value::Table::new();
@@ -112,6 +133,10 @@ pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
                 .collect(),
         ),
     );
+
+    if !project.materialize.is_empty() {
+        doc.insert("io".into(), io_manifest_value(project));
+    }
 
     toml::to_string_pretty(&toml::Value::Table(doc))
         .map_err(|e| EngineError::env(30, format!("运行态清单序列化失败: {e}")))
@@ -289,5 +314,27 @@ kind = "function"
 
         let again = sync_runtime_manifest(&ProjectConfig::load(root).unwrap()).unwrap();
         assert_eq!(again.removed_legacy, None, "第二次同步已无旧名可删");
+    }
+
+    #[test]
+    fn should_preserve_io_materialize_modes_in_runtime_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dev = format!(
+            "{DEV}\n[[io.materialize]]\ntable = \"mid_special\"\nmode = \"insert_batch\"\n\n[[io.materialize]]\ntable = \"mid_fast\"\nmode = \"copy_stream\"\n"
+        );
+        std::fs::write(root.join("spinduck.toml"), dev).unwrap();
+
+        let project = ProjectConfig::load(root).unwrap();
+        sync_runtime_manifest(&project).unwrap();
+        let runtime = ProjectConfig::load(&root.join(".spinduck")).unwrap();
+        assert_eq!(
+            runtime.materialize_mode("mid_special"),
+            crate::io::MaterializeMode::InsertBatch
+        );
+        assert_eq!(
+            runtime.materialize_mode("mid_fast"),
+            crate::io::MaterializeMode::CopyStream
+        );
     }
 }

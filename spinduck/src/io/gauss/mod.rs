@@ -21,7 +21,7 @@ mod materialize;
 
 pub use materialize::{
     materialize_parallel, materialize_parallel_with_progress, MaterializeBatch, MaterializeMode,
-    MaterializeOutcome,
+    MaterializeOptions, MaterializeOutcome,
 };
 
 /// GaussDB 连接（同步，无 TLS；v1 单连接）。
