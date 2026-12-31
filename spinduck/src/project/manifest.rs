@@ -46,6 +46,7 @@ pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
     prj.insert("name".into(), project.name.clone().into());
     prj.insert("kernel".into(), project.kernel.clone().into());
     doc.insert("project".into(), prj.into());
+
     let mut engine = toml::value::Table::new();
     engine.insert("set_oriented".into(), project.set_oriented.as_str().into());
     engine.insert(
@@ -53,7 +54,16 @@ pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
         loop_parallel_manifest_value(&project.loop_parallel),
     );
     doc.insert("engine".into(), engine.into());
+    doc.insert("runtime".into(), runtime_table(project)?.into());
+    doc.insert("paths".into(), paths_table(project)?.into());
+    doc.insert("cases".into(), cases_table(project)?.into());
+    doc.insert("entry".into(), entries_array(project));
 
+    toml::to_string_pretty(&toml::Value::Table(doc))
+        .map_err(|e| EngineError::env(30, format!("运行态清单序列化失败: {e}")))
+}
+
+fn runtime_table(project: &ProjectConfig) -> Result<toml::value::Table, EngineError> {
     let mut rt = toml::value::Table::new();
     rt.insert("source".into(), path_text(&project.root)?.into());
     rt.insert(
@@ -64,8 +74,10 @@ pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
         "note".into(),
         "运行态快照：由 `spinduck compile --sync-manifest` 生成，禁止手改（唯一真源 = 项目根 spinduck.toml）".into(),
     );
-    doc.insert("runtime".into(), rt.into());
+    Ok(rt)
+}
 
+fn paths_table(project: &ProjectConfig) -> Result<toml::value::Table, EngineError> {
     let mut paths = toml::value::Table::new();
     paths.insert("ddl".into(), path_text(&project.ddl_dir)?.into());
     paths.insert("routines".into(), path_text(&project.routines_dir)?.into());
@@ -78,8 +90,10 @@ pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
         path_text(&project.baselines_dir)?.into(),
     );
     paths.insert("home".into(), path_text(&project.home_dir)?.into());
-    doc.insert("paths".into(), paths.into());
+    Ok(paths)
+}
 
+fn cases_table(project: &ProjectConfig) -> Result<toml::value::Table, EngineError> {
     let mut cases = toml::value::Table::new();
     cases.insert(
         "include".into(),
@@ -91,33 +105,29 @@ pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
                 .collect::<Result<Vec<_>, _>>()?,
         ),
     );
-    doc.insert("cases".into(), cases.into());
+    Ok(cases)
+}
 
-    doc.insert(
-        "entry".into(),
-        toml::Value::Array(
-            project
-                .entries
-                .iter()
-                .map(|e| {
-                    let mut t = toml::value::Table::new();
-                    t.insert("routine".into(), e.routine.clone().into());
-                    t.insert(
-                        "kind".into(),
-                        match e.kind {
-                            CaseKind::Function => "function",
-                            CaseKind::Procedure => "procedure",
-                        }
-                        .into(),
-                    );
-                    toml::Value::Table(t)
-                })
-                .collect(),
-        ),
-    );
-
-    toml::to_string_pretty(&toml::Value::Table(doc))
-        .map_err(|e| EngineError::env(30, format!("运行态清单序列化失败: {e}")))
+fn entries_array(project: &ProjectConfig) -> toml::Value {
+    toml::Value::Array(
+        project
+            .entries
+            .iter()
+            .map(|e| {
+                let mut t = toml::value::Table::new();
+                t.insert("routine".into(), e.routine.clone().into());
+                t.insert(
+                    "kind".into(),
+                    match e.kind {
+                        CaseKind::Function => "function",
+                        CaseKind::Procedure => "procedure",
+                    }
+                    .into(),
+                );
+                toml::Value::Table(t)
+            })
+            .collect(),
+    )
 }
 
 /// 写入/刷新运行态快照（单一写入者 = `compile --sync-manifest`）。
@@ -169,6 +179,7 @@ pub(crate) fn abs_clean_path(p: &std::path::Path) -> Result<PathBuf, EngineError
         .map_err(|e| EngineError::env(30, format!("解析绝对路径 {}: {e}", p.display())))?;
     Ok(lexical_clean(&abs))
 }
+
 fn lexical_clean(path: &std::path::Path) -> PathBuf {
     let mut out = PathBuf::new();
     let mut has_root = false;
@@ -334,5 +345,25 @@ kind = "function"
 
         let again = sync_runtime_manifest(&ProjectConfig::load(root).unwrap()).unwrap();
         assert_eq!(again.removed_legacy, None, "第二次同步已无旧名可删");
+    }
+
+    #[test]
+    fn should_lexically_clean_paths() {
+        let cases = [
+            (".", ""),
+            ("./a/./b/../c", "a/c"),
+            ("/..", "/"),
+            ("/a/../../b", "/b"),
+            ("../sibling", "../sibling"),
+            ("/tmp/proj/.", "/tmp/proj"),
+            ("proj/../proj/./sql/ddl", "proj/sql/ddl"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                lexical_clean(std::path::Path::new(input)),
+                PathBuf::from(expected),
+                "input: {input}"
+            );
+        }
     }
 }

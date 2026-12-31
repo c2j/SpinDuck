@@ -6527,3 +6527,5 @@ fold 与 ast.rs MOD 分支同口径分流：
   - `cargo clippy --all-features --tests -- -D warnings` → exit 0；
   - `cargo test --features cli` → exit 0（77 suites，1491 passed / 0 failed / 1 ignored；其中 `lib` 869、`tests/cli.rs` 133、`tests/verify_chain.rs` 9、`tests/set_oriented_config.rs` 9 全绿）；
   - `cargo audit`：未改 `Cargo.toml`/`Cargo.lock`（`origin/main` 预存 `serde_json 1.0.154` 告警由 PR #71 单独修复）。
+- **迁移说明**：旧格式（含相对路径）运行态快照需回研发态目录重跑 `compile --sync-manifest` 才会重写为绝对路径（从运行态目录执行按设计不回写快照）。
+- **R1 复审修复**（F1 + N3/N4/N7）：`project::split_case_pattern` 同时按 `/` 与 `\` 切分 `[cases].include`（红 `C:\proj\cases\*.case.toml` → `None`，绿 `Some(("C:\\proj\\cases", "*.case.toml"))`）；`manifest_text` 拆小辅助函数至 ≤60 行；新增 `project::manifest::tests::should_lexically_clean_paths`；`abs_clean_path` 与 `lexical_clean` 间补空行。门禁复跑：`fmt` exit 0、`clippy --all-features --tests -- -D warnings` exit 0、`cargo test --features cli` exit 0（77 suites，1493 passed / 0 failed / 1 ignored；`lib` 871、`cli.rs` 133、`verify_chain` 9、`set_oriented_config` 9）。

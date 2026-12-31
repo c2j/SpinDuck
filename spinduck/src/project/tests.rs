@@ -442,3 +442,26 @@ fn should_read_optional_codeweb_path_and_ignore_unknown_keys() {
         .unwrap();
     assert_eq!(bare.codeweb_dir, None);
 }
+
+#[test]
+fn should_split_case_pattern_with_unix_windows_and_mixed_separators() {
+    let cases = [
+        (
+            r"C:\proj\cases\*.case.toml",
+            Some((r"C:\proj\cases", "*.case.toml")),
+        ),
+        (
+            r"C:\proj\cases/*.case.toml",
+            Some((r"C:\proj\cases", "*.case.toml")),
+        ),
+        ("cases/*.case.toml", Some(("cases", "*.case.toml"))),
+        (
+            "/abs/proj/cases/*.case.toml",
+            Some(("/abs/proj/cases", "*.case.toml")),
+        ),
+        ("*.case.toml", None),
+    ];
+    for (pat, expected) in cases {
+        assert_eq!(split_case_pattern(pat), expected, "pattern: {pat}");
+    }
+}
