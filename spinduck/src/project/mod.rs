@@ -18,6 +18,7 @@ mod tests;
 
 pub use case::{AssertKind, CaseAssert, CaseConfig, CaseKind, Scenario};
 pub use entry::EntryConfig;
+pub(crate) use manifest::abs_clean_path;
 pub use manifest::{manifest_text, sync_runtime_manifest, ManifestSync, SNAPSHOT_FILE};
 pub use materialize::MaterializeTableConfig;
 
@@ -406,7 +407,7 @@ impl ProjectConfig {
     pub fn case_files(&self) -> Result<Vec<PathBuf>, EngineError> {
         let mut out = Vec::new();
         for pat in &self.case_includes {
-            let Some((dir_part, file_pat)) = pat.rsplit_once('/') else {
+            let Some((dir_part, file_pat)) = split_case_pattern(pat) else {
                 continue;
             };
             let dir = self.root.join(dir_part);
@@ -417,4 +418,13 @@ impl ProjectConfig {
         out.sort();
         Ok(out)
     }
+}
+
+/// 拆分 `[cases].include` 模式为 `(目录段, 文件通配)`。
+///
+/// 跨平台约定：同时将 `/` 与 `\` 视为路径分隔符，确保 Windows 下 `std::path::absolute`
+/// 产出的 `C:\proj\cases\*.case.toml` 也能切分且可在 POSIX 宿主上直接单测；
+/// 理论上 POSIX 下含字面量 `\` 的目录/文件名不在配置模式支持范围内。
+pub(crate) fn split_case_pattern(pat: &str) -> Option<(&str, &str)> {
+    pat.rsplit_once(['/', '\\'])
 }

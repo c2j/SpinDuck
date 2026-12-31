@@ -6,25 +6,32 @@
   `lib/ogsql-parser`）→ 内部 IR → 树遍历解释器；控制流、变量、游标、异常、
   事务标记全部在 Rust 内实现，SQL 语句下发 DuckDB 执行。
 - **内核锚定**：DuckDB **1.5.5**（`duckdb` crate `=1.10505.0`，bundled 静态链接）。
-- **数据通路**：GaussDB 只读物化进 DuckDB → 引擎处理 → 结果回写 GaussDB
-  （PG 线协议，`gaussdb::sync`，见「已知限制」的认证条目）。
+- **数据通路**：GaussDB 物化进 DuckDB（默认 `COPY STREAM` 快路径，入库前失败自动回落
+  500 行 `INSERT`）→ 引擎处理 → 结果回写 GaussDB（`sync` 三模式 `append` / `slice` /
+  `upsert`，PG 线协议 `gaussdb::sync`；当前 `NoTls` 明文，见「已知限制」）。
+- **发版**：最新为 `v0.4.0`；预编译产物仅 Linux x86_64 / aarch64 与 Windows x86_64
+  （平台矩阵 3/6），详见「发版产物」。
 
 设计文档：[`docs/architecture.md`](docs/architecture.md)（机制）；
-实证记录：[`docs/validation.md`](docs/validation.md)（V1–V10）；
+实证记录：[`docs/validation.md`](docs/validation.md)（V1–V61）；
 工程规范：[`AGENTS.md`](AGENTS.md)。
 
 ## 快速开始
 
 ```bash
+git submodule update --init lib/ogsql-parser   # path 依赖，编译必需（fastaas 为私有项目，不拉取）
 cd spinduck
-export CARGO_HOME=../.cargo-home            # 本仓库自带依赖缓存
 
 cargo build --features cli                  # 默认 native（DuckDB bundled）
-cargo build --features gauss                # 追加 GaussDB 连接器
+cargo build --features cli,gauss            # 追加 GaussDB 连接器（发版产物同此组合）
 
 ./target/debug/spinduck version
 ./target/debug/spinduck help
 ```
+
+`spinduck` 共 12 个子命令（以 `spinduck/src/cli/args/mod.rs` 为准）：`version`、`help`、
+`compile`、`rules probe`、`explain`、`materialize`、`sync`、`deploy`、`query`、`compare`、
+`batch`、`call`。预编译二进制见「发版产物」。
 
 ### 1. 语料编译体检
 
@@ -93,8 +100,16 @@ export SPINDUCK_OG_HOST=127.0.0.1 SPINDUCK_OG_PORT=5433 \
 ./target/debug/spinduck materialize --db /tmp/w.duckdb --table mid_yjqs_detail \
   --where "bcrq = '20240105'"                       # 按分区键增量
 ./target/debug/spinduck sync --db /tmp/w.duckdb --table dat_inst_fund_cjqs \
-  --cols bcrq,fund_code,scdm,cjsl,cjje,fee
+  --cols bcrq,fund_code,scdm,cjsl,cjje,fee           # 缺省 --mode append
+
+# 三种回写模式（前置守卫 G1 schema / G2 slice 越界 / G3 upsert key / G4 目标唯一索引）
+./target/debug/spinduck sync … --mode slice  --slice bcrq=20240105          # 同事务先删该切片再追加
+./target/debug/spinduck sync … --mode upsert --key bcrq,fund_code           # 目标 key 须有唯一/PK 索引
 ```
+
+物化默认走 `COPY STREAM` 快路径（多表 `--table a,b` 并行，`--jobs <n>`；CSV 行数与入库行数
+交叉核对）；**入库前**失败自动回落 500 行/语句批量 `INSERT`，入库后的失败不回落。
+对真实例的操作纪律与尚未落地的门禁见 `docs/runbook-real-gaussdb.md` 与「已知限制」。
 
 ### 4. 规则探针
 
@@ -106,7 +121,7 @@ export SPINDUCK_OG_HOST=127.0.0.1 SPINDUCK_OG_PORT=5433 \
 ### 5. 项目态编译与运行计划（compile --dir）
 
 在项目根（含 `spinduck.toml`）声明本项目对外可调用的存过全名，项目态 `compile`
-从这些入口（或显式 `--entry`，独立例程可用裸名）出发，经 codeweb 0.9.7 图求闭包、
+从这些入口（或显式 `--entry`，独立例程可用裸名）出发，经进程内嵌入的 codeweb v0.9.11 图求闭包、
 按入口落盘运行计划，并对入口链可达例程做 IR 体检——缺件即红，不留"生成了但跑不通"
 的中间态（同文件不可达例程不进体检，口径见 `docs/design-compile.md`「体检范围」）：
 
@@ -122,7 +137,7 @@ kind = "function"
 ```
 
 下面是输出形态（契约示意，逐字口径见 `tests/cli/compile_entry.rs` 与
-`compile_manifest.rs`；复现需 codeweb 0.9.7 在 PATH 或经 `--codeweb-bin` 给出）：
+`compile_manifest.rs`；codeweb 已嵌入进程内，无需外部 CLI）：
 
 ```bash
 ./target/debug/spinduck compile --dir ../golden/case_corpus_purchase --sync-manifest
@@ -161,7 +176,11 @@ kind = "function"
 | SQL 上下文函数分派 | ✅ 表达式级→内核宏（路径③）；已注册例程调用→参数元组缓存化下沉（路径②，`sqlfn`）；路径① UDF 仍推迟（`architecture.md` §8.3） |
 | `EXECUTE IMMEDIATE`（静态文本与运行期拼接同一管线） | ✅ 与 OPEN FOR 共用解析/改写管线；`USING` 绑定 ⛔ 待做（`ENG-0058`，变量须先拼进文本） |
 | 事务标记 `COMMIT`/`ROLLBACK` | ✅ 统一事务边界：最外层调用包 `BEGIN…COMMIT`，过程内 `COMMIT`/`ROLLBACK` 即时生效并重开（`architecture.md` §3.5） |
-| GaussDB 物化/回写 | ✅（文本承载；回写走驱动 `copy_in`（COPY FROM STDIN）单事务追加、物化 500 行/语句批量 INSERT，实测 100k/98k 分别 25.6s/0.89s，见 validation V26.4） |
+| GaussDB 物化 | ✅ 默认 `COPY STREAM` 快路径 + 入库前失败自动回落 500 行/语句批量 `INSERT` + 多表并行 + CSV 行数交叉核对（V27；回落前的批量 INSERT 基线 100k 行 25.6s，见 V26.4） |
+| GaussDB 回写 `sync` | ✅ `append` / `slice` / `upsert` 三模式 + G1–G4 前置守卫（V50）；append/slice 走驱动 `copy_in`（COPY FROM STDIN）。⚠️ 仅在 openGauss 5.0.0 容器上实测，真 GaussDB 实例端到端对账与千万级实证未闭环；`NoTls`；破坏性门禁未实现 |
+| 编译期 SQL 门禁 | ✅ Gate 1A/1B（IR 与引用/列）、Gate 2A/2B（顶层 DDL 与 stub prepare）；1B/2B 只覆盖入口链可达例程（`docs/design-compile.md`） |
+| `batch`（`.sdsh` 多指令同进程脚本） | ✅ 见 `docs/spinduck-batch-sdsh-design.md` |
+| 集合化执行（V2/V3/V3.1）+ `call --loop-parallel` + 回退 lookup 缓存 | ✅ 已落地；⚠️ 外部通用语料覆盖仍窄：80 个探针里论文与基准案例 0/80 可转换（`docs/performance-optimization/docs/spinduck-set-oriented-gap-report.md`） |
 | `rownum = 1` 首行谓词 | ✅ `[patterns] rownum_first_row`（AST 级，语料 42 处：顶层 SELECT 与 `INSERT … SELECT` 子查询；UPDATE/DELETE 无对应语法位，原样下发由内核报错） |
 | 记录变量限定字段下发 SQL（`INSERT … VALUES (r.field)`） | ✅ `BindSrc::Field`（`$v_<rec>__<field>` 绑定） |
 | `%ROWTYPE` 整行记录 + 显式 `FETCH c INTO rec` | ✅ |
@@ -172,7 +191,7 @@ kind = "function"
 | 合并 COMMIT 开关（`Engine::batch_commit`） | ✅ 默认 OFF（§3.5 逐行即时提交不变）；ON 时过程内 INSERT 攒批合并 + COMMIT 吞并 + 出口统一提交（100k 稳态 938s→316s；CLI `call --batch-commit`，大业务配 `--step-budget` 放大预算；失败行数据级跳过的偏差点见 writebuf.rs，validation V26.3/V26.7） |
 | 用例原生断言层（无容器） | ✅ `[[case.assert]]`（`rows`/`call`/`out`/`error` 四维，进程内内核逐值比对）+ 语料形态覆盖门禁 `config/corpus_forms.toml`（`architecture.md` §12.1、validation V21） |
 | 审计日志 `call --trace`（text/jsonl、四级阶梯、sqlid + sidecar 全文反查）与 `explain --trace` 关联视图 | ✅ 逐条全量、逐行 flush、缺件即红不留文件（validation V39；§11.2「落地口径」列明 `elapsed_us`/`step`/轮转未落地） |
-| 项目态编译 `spinduck compile --dir` | ✅ codeweb 图闭包 → 按入口落盘运行计划 + IR 体检 + 缺件即红；`--sync-manifest` 写运行态 `conf/spinduck.runtime.toml` 快照（`architecture.md` §11.1、§12.1；旧 `plan`/`verify` 子命令已删除，issue #38） |
+| 项目态编译 `spinduck compile --dir` | ✅ 进程内嵌入 codeweb v0.9.11 图闭包 → 按入口落盘运行计划 + IR 体检 + 缺件即红；`--sync-manifest` 写运行态 `conf/spinduck.runtime.toml` 快照（`architecture.md` §11.1、§12.1；旧 `plan`/`verify` 子命令已删除，issue #38） |
 | `RETURN NEXT` / `PIPE ROW` / 集合类型（嵌套表/数组）/ 带参游标 | ⛔ 待做（语料仅 3+1 例；`RETURN NEXT`/`PIPE ROW`/集合元素**赋值**/`OPEN c(args)` 编译期显式拒绝，集合元素**读取**不属拒绝面，见「已知限制」） |
 | 例程目录持久化 | ✅ 内核内 `spinduck_routines` 表存源 DDL 文本，`reload_catalog` 按当前规则重放编译（`--db` 落盘后跨进程恢复） |
 
@@ -213,12 +232,15 @@ ELF 版本化符号，不采信构建参数写了什么）；每个目标从**�
 `call prc_smoke 14 null` 并断言 `OUT p_o = 42`。`workflow_dispatch` 入口只构建上传
 artifact、不发布（实测与踩坑记录见 `docs/validation.md` V25）。
 
-已发布版本：`v0.1.1`（首跑）与 `v0.1.2`（复跑，含发版矩阵与缓存缺陷修复的证据）——
-各为三个目标的压缩包 + `SHA256SUMS.txt` 四个资产，断言原文（含 Windows 侧
-`dumpbin /dependents` 的静态导入清单）与两轮差异登记在 V25。发版按
+构建参数：自 `v0.1.5` 起 `release.yml` 以 `--features cli,gauss` 构建（此前产物不含
+GaussDB 连接器）。
+
+已发布版本：最新 `v0.4.0`（`v0.1.1` 首跑、`v0.1.2` 复跑，含发版矩阵与缓存缺陷修复的
+证据，见 V25）——每版为三个目标的压缩包 + `SHA256SUMS.txt` 四个资产，断言原文（含
+Windows 侧 `dumpbin /dependents` 的静态导入清单）与差异登记在 V25。发版按
 "bump 随 PR 落地 → 常驻五门禁绿 → 合并 → tag 打在 CI 已验证的 main head"顺序进行。
 
-macOS 双架构与 Windows 7 在 `AGENTS.md` §10 矩阵内，但**当前没有发版 job**。
+当前落地 3/6 个目标；macOS 双架构与 Windows 7 在 `AGENTS.md` §10 矩阵内，但**当前没有发版 job**。
 
 ## 关键约束
 
@@ -244,8 +266,16 @@ macOS 双架构与 Windows 7 在 `AGENTS.md` §10 矩阵内，但**当前没有�
   下沉（`sqlfn`，路径②；确定性前提 + 10 万元组上界；上下文互引显式拒绝 `BIZ-0160`），
   其余名字（宏路径③只覆盖纯表达式函数、UDF 路径①仍推迟）会得到 `KERNEL-0010`
   Catalog Error，属明确失败、不静默降级。
-- `materialize` 逐行 INSERT / `sync` 逐行往返：**已落地批量通道**（V26）——物化 500 行/语句
-  多值 INSERT、回写走驱动 `copy_in`（COPY FROM STDIN）单事务追加；100k/98k 实测 25.6s / 0.89s。
+- 物化与回写已不是逐行往返：V26 先落地批量通道（物化 500 行/语句多值 INSERT、回写
+  `copy_in`），V27 起物化默认 `COPY STREAM`，入库前失败回落到上述 INSERT。open issue
+  `#20`（PR #14 评审的文档纠偏）、`#21`（COPY STREAM 边界项）待处理。
+- **`NoTls` 硬编码**：连接器不支持 TLS，`sslmode=require` 的实例连不上
+  （`docs/design-production-gaussdb.md`）。**破坏性门禁**（`ALLOW_SCHEMA_DROP` /
+  `ALLOW_SHADOW_CREATE`）**未实现**，对真实例只读靠操作者纪律
+  （`docs/runbook-real-gaussdb.md`）。
+- 真 GaussDB 实例上的端到端对账、千万行量级实证**未闭环**；现有实证来自 openGauss
+  5.0.0 容器与回环夹具。
+- open issue `#40`：相对 `--dir` 下运行态快照写入相对路径，"运行态目录自足"尚不成立。
 - GaussDB/openGauss 的 **sha256 口令认证已可用**（2026-11-07 换驱动）：数据通道由纯 Rust
   `postgres` 改为 `rust-opengauss` 的同步门面 `gaussdb::sync::*`（实现 sha256 /
   md5-sha256 / SM3），默认口令形态实例直连由 `tests/gauss_sha256.rs` 三条断言锁定
