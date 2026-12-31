@@ -1,23 +1,29 @@
 ---
 title: 快速上手
 linkTitle: 快速上手
-description: 构建 SpinDuck CLI，并完成一次语料编译体检。
+description: 构建 SpinDuck CLI，完成一次语料编译体检，并了解子命令。
 icon: fa-solid fa-rocket
 weight: 10
 ---
 
-## 环境与构建 {#build}
+## 安装或构建 {#build}
 
-在 `spinduck/` 目录使用 stable Rust 构建。仓库提供依赖缓存目录：
+`v0.4.0` 的预编译产物附在 GitHub Release 上（Linux x86_64、Linux aarch64、Windows x86_64；范围见[能力与限制]({{< relref "capabilities" >}})），以 `--features cli,gauss` 构建。
+
+从源码构建时，先初始化解析器子模块（path 依赖），再在 `spinduck/` 目录使用 stable Rust：
 
 ```bash
+git submodule update --init lib/ogsql-parser
 cd spinduck
-export CARGO_HOME=../.cargo-home
 cargo build --features cli
 ./target/debug/spinduck version
 ```
 
-`--features gauss` 追加 GaussDB 连接器。DuckDB 内核锚定为 1.5.5（`duckdb` crate `=1.10505.0`，bundled 静态链接）。
+`--features gauss` 追加 GaussDB 连接器（git 依赖 `rust-opengauss`，`rev` 钉死）。DuckDB 内核锚定为 1.5.5（`duckdb` crate `=1.10505.0`，bundled 静态链接）。`codeweb v0.9.11` 已进程内嵌入，不再需要外部 `codeweb` CLI。
+
+## 子命令 {#subcommands}
+
+`spinduck` 共 12 个子命令（见 `spinduck/src/cli/args/mod.rs`）：`version`、`help`、`compile`、`rules probe`、`explain`、`materialize`、`sync`、`deploy`、`query`、`compare`、`batch`、`call`。
 
 ## 编译体检 {#compile}
 
@@ -31,7 +37,7 @@ cargo build --features cli
 
 ## 数据通路 {#data}
 
-GaussDB 只读物化进 DuckDB，执行后回写 GaussDB。连接口令使用 `SPINDUCK_OG_*` 环境变量，不进入命令行。
+GaussDB 数据经 `materialize` 物化进 DuckDB，由引擎处理，再按需经 `sync` 回写。连接口令使用 `SPINDUCK_OG_*` 环境变量，不进入命令行。当前连接为明文（`NoTls`）。物化通道、回写模式，以及哪些环节尚未在真实 GaussDB 实例上验证，见[能力与限制]({{< relref "capabilities" >}})。
 
 ## 文档站点 {#docs-site}
 

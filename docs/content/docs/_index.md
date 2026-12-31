@@ -7,4 +7,4 @@ cascade:
   type: docs
 ---
 
-These pages summarize facts already established by the repository README and validation records. They do not duplicate the detailed design documents.
+These pages summarize facts already established by the repository README, `docs/architecture.md`, and the validation records (`docs/validation.md`, V1–V61). They do not duplicate the detailed design documents. Where the documents disagree, the source code and the validation records win.
