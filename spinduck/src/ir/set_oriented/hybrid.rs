@@ -19,6 +19,17 @@ use crate::ir::set_oriented::region::CursorRegion;
 use crate::ir::{IrProg, IrStmt, VarName};
 use std::collections::BTreeSet;
 
+/// 混合批写段结束后回写运行帧的单条查找同步查询（#65 尾注修复）：
+/// 在 `[__SD_LO__, __SD_HI__)` 上按 `__sd_rn DESC LIMIT 1` 取回最后一条
+/// 生效行的查找目标值（含精确 `NULL`），写入 `Frame[var]`；返回 0 行
+/// 表示段内无生效命中（如全 miss carryover），保持原帧值不变。
+#[derive(Debug, Clone)]
+pub(crate) struct FrameSync {
+    pub var: VarName,
+    pub sql: String,
+    pub binds: Vec<(String, super::BindSrc)>,
+}
+
 /// 混合调度规格：游标名 + FETCH pc + 唯一早退出口 pc + `sd_cur`
 /// 物化 SELECT（`__sd_rn` 0 基行号，只在物化时赋一次）。
 #[derive(Debug, Clone)]

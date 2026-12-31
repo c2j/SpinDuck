@@ -12,6 +12,7 @@ use ogsql_parser::ast::Statement;
 use ogsql_parser::token::tokenizer::Tokenizer;
 
 mod batch_hooks;
+mod hybrid_sync;
 mod loop_parallel;
 mod set_oriented;
 mod support;

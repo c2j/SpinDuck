@@ -187,6 +187,8 @@ pub(super) struct MissOut {
     pub pc: usize,
     pub targets: Vec<VarName>,
     pub sql: String,
+    /// 混合批写段级查询模板（读 `__SD_HCUR__` 并受 `[__SD_LO__, __SD_HI__)` 约束）。
+    pub seg_sql: Option<String>,
     pub binds: Vec<(String, BindSrc)>,
 }
 
@@ -285,6 +287,8 @@ pub(super) struct ResolvedLookup {
     pub render: LookupRender,
     pub group: usize,
     pub filter_on_miss: bool,
+    /// 零异常入口守卫 carryover 查找标志（miss 时不改写目标变量）。
+    pub entry_guard: bool,
     /// 异构 CASE 写汇（copy 据此组装计算 CASE，绕过常规 kind 对齐）。
     pub case_sink: Option<CaseSink>,
     /// 渲染文本引用的其他查找变量（跨查找替换记录）：批写注册其派生表/

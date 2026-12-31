@@ -6529,3 +6529,30 @@ fold 与 ast.rs MOD 分支同口径分流：
   - `cargo audit`：未改 `Cargo.toml`/`Cargo.lock`（`origin/main` 预存 `serde_json 1.0.154` 告警由 PR #71 单独修复）。
 - **迁移说明**：旧格式（含相对路径）运行态快照需回研发态目录重跑 `compile --sync-manifest` 才会重写为绝对路径（从运行态目录执行按设计不回写快照）。
 - **R1 复审修复**（F1 + N3/N4/N7）：`project::split_case_pattern` 同时按 `/` 与 `\` 切分 `[cases].include`（红 `C:\proj\cases\*.case.toml` → `None`，绿 `Some(("C:\\proj\\cases", "*.case.toml"))`）；`manifest_text` 拆小辅助函数至 ≤60 行；新增 `project::manifest::tests::should_lexically_clean_paths`；`abs_clean_path` 与 `lexical_clean` 间补空行。门禁复跑：`fmt` exit 0、`clippy --all-features --tests -- -D warnings` exit 0、`cargo test --features cli` exit 0（77 suites，1493 passed / 0 failed / 1 ignored；`lib` 871、`cli.rs` 133、`verify_chain` 9、`set_oriented_config` 9）。
+
+## V63. #65 尾注独立正确性修复：duplicate hybrid 批写段 `Frame` 回写与段级 `miss_outs` 保序（2026-12-31）
+
+- **根因复现**：
+  - **缺陷 1（批写段 lookup 赋值未回写 `Frame`）**：`engine/set_oriented.rs::run_hybrid_body` 在每个非空批写段 `[lo, hi)` 执行 `exec_hybrid_segment` 后直接进入异常行 `replay_cursor_row` 或循环结束，从未将段内最后一条生效 hit 行的 lookup 目标变量值（含精确 `NULL`）回写到运行期 `Frame`。导致紧随其后的 `duplicate`（`TOO_MANY_ROWS`）重放读取过期 carryover 值（初始 `'INIT'` 而非上一 hit 的 `'K1'`/`'K2'`/`NULL`）。
+  - **缺陷 2（尾部 `miss_outs` 无条件覆盖异常行 OUT）**：`run_hybrid_body` 在全部异常行重放及循环结束后无条件遍历 `plan.miss_outs` 写回 `Frame`。当循环含多 lookup（如 L1 全 miss 产出非空 `miss_out='miss:L1'` + L2 hit/dup 进入 duplicate hybrid 且末行 dup 写 `p_o_msg='dup2:S2:K1'`）时，尾部 `miss_outs` 将更晚发生的异常行 OUT 覆盖回 `'miss:L1'`；且在 L2 在前、L1 全 miss 在后的形态下，前段 L1 的 `miss_out` 未在后行重放前同步到 `Frame`。
+  - **守卫边界核查**：单 lookup 下 `hit`/`miss`/`duplicate` 混排仍由既有 `vguard.rs` `mixed` 守卫（`COUNT(*) FILTER (WHERE _b.__cnt IS NULL) > 0 AND COUNT(*) FILTER (WHERE _b.__cnt IS NOT NULL) > 0`）返回 `Status::Skipped { reason: AmbiguousTop1Tie }`，不放宽既有守卫；双 lookup（全 miss + hit/dup）形态真实进入 duplicate hybrid。
+- **最小修复**：
+  - 新增 `spinduck/src/ir/set_oriented/hybrid_sync.rs`（207 行）：按查找程序序为混合计划构造段级 `FrameSync` 查询（`ORDER BY sd_cur.__sd_rn DESC LIMIT 1`，对 `entry_guard`/`filter_on_miss` 过滤命中条件以区分精确 `NULL` 命中与 miss 无行，对前序 `filter_on_miss` 注入跳行门控），并为 `miss_outs` 装配基于 `__SD_HCUR__` 的段级 `seg_sql` 与绑定；
+  - `spinduck/src/ir/set_oriented/{hybrid,lookup/mod,resolve,vguard,entry,generate,mod}.rs`：新增 `FrameSync` 与 `MissOut.seg_sql`、`ResolvedLookup.entry_guard`，接入 `rename_cursor_fn_cache`；
+  - 新增 `spinduck/src/engine/hybrid_sync.rs`（75 行）：`Engine::sync_hybrid_segment_frame` 在每段 `[lo, hi)` 执行后按程序序回写 `hybrid_frame_syncs` 与段级 `miss_outs`（经 `coerce_for_slot` 对齐声明槽类型）；
+  - `spinduck/src/engine/set_oriented.rs`（+12/-12，净增 0 行）：每个非空批写段后调用 `sync_hybrid_segment_frame`，移除 `run_hybrid_body` 尾部无条件 `miss_outs` 循环，并在 `substitute_hcur` 同步替换 `hybrid_frame_syncs` 与 `miss_outs.seg_sql` 的 `__SD_HCUR__`。
+- **TDD 先红后绿**（新增 `spinduck/tests/set_oriented_duplicate_hybrid_regression.rs`，8 个回归用例，全数验证真实进入 duplicate hybrid 批写或守卫拒绝）：
+  - `should_sync_frame_carryover_on_hit_duplicate_hit`：红 行 2 `kind` 得 `Str("INIT")` vs Off `Str("K1")` → 绿；
+  - `should_sync_last_hit_on_hit_then_trailing_duplicate`：红 行 3 `kind` 得 `Str("INIT")` vs Off `Str("K2")` → 绿；
+  - `should_preserve_initial_carryover_on_leading_duplicate_then_hit`：dup 首行继承 `'INIT'`，回归锁定绿；
+  - `should_skip_single_lookup_mixed_miss_and_duplicate_and_match_off`：单 lookup `hit→miss→dup→hit` / `hit→dup→miss→hit` 锁定 `Skipped(AmbiguousTop1Tie)` 且与 Off 一致；
+  - `should_not_overwrite_later_duplicate_out_with_miss_outs_in_hybrid`：红 缺陷 2 末行 dup OUT 被覆盖为 `{"p_o_msg": Str("miss:L1")}` vs Off `{"p_o_msg": Str("dup2:S2:K1")}`（且行 2 carryover 得 `Str("INIT")` vs `Str("K1")`） → 绿；
+  - `should_sync_earlier_segment_miss_out_before_later_duplicate_replay`：验证前段 `miss_out` 在后行 dup 重放前同步到 `Frame`（`p_o_seen = "miss:L1|dup2:S2:K1"`） → 绿；
+  - `should_write_back_null_hit_value_before_duplicate`：红 `hit(NULL)→dup` 行 2 得 `Str("INIT")` vs Off `Null` → 绿；
+  - `should_sync_each_segment_across_interleaved_duplicates`：红 `hit1→dup1→hit2→dup2→hit3` 行 2/4 均得 `Str("INIT")` vs Off `Str("K1")`/`Str("K3")` → 绿。
+- **本地全门禁**：
+  - `cargo audit`（含 `.github/workflows/ci.yml` 全部 7 项构建期 `zip` `--ignore`）→ exit 0（0 vulnerabilities，7 allowed warnings）；
+  - `cargo fmt --all -- --check` → exit 0；
+  - `cargo clippy --all-features --tests -- -D warnings` → exit 0；
+  - `cargo test --features cli` → exit 0（78 suites，1501 passed / 0 failed / 1 ignored）；
+  - `cargo test --features "cli,gauss" --lib` → exit 0（912 passed / 0 failed / 0 ignored）。

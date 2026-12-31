@@ -14,6 +14,7 @@ mod expr;
 mod filter;
 mod generate;
 mod hybrid;
+mod hybrid_sync;
 use generate::generate;
 mod lookup;
 pub(crate) mod lookup_outcome;
