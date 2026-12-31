@@ -424,6 +424,8 @@ fn finish(
     let mut top1_guards = fill_binds(top1_guards);
     let mut exc_guards = fill_binds(exc_guards);
     let mut expr_guards = entry::bind_guards(generated.expr_guards, &binds)?;
+    let mut hybrid_frame_syncs =
+        super::hybrid_sync::prepare(hybrid_on, &projections, &mut miss_outs, &binds);
     // fn_site 物化前导：游标 WHERE site 的 distinct_sql 为编译期原文
     // （含源表与过滤），INSERT 位 site 为 copy_sql 生成的
     // distinct-over-sd_cur 查询（needs_sd_cur，依赖游标表先行物化）。
@@ -466,6 +468,10 @@ fn finish(
     }
     for m in &mut miss_outs {
         m.sql = rename_cursor_fn_cache(&m.sql);
+        m.seg_sql = m.seg_sql.as_deref().map(rename_cursor_fn_cache);
+    }
+    for s in &mut hybrid_frame_syncs {
+        s.sql = rename_cursor_fn_cache(&s.sql);
     }
     if let Some(h) = &mut hspec {
         h.hcur_sql = rename_cursor_fn_cache(&h.hcur_sql);
@@ -525,9 +531,11 @@ fn finish(
             .map(|m| entry::MissOut {
                 targets: m.targets,
                 sql: m.sql,
+                seg_sql: m.seg_sql,
                 binds: m.binds,
             })
             .collect(),
+        hybrid_frame_syncs,
         discriminator,
     };
     Ok(plan)

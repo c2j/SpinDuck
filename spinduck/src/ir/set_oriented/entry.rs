@@ -46,6 +46,8 @@ pub(crate) struct ViewPrelude {
 pub(crate) struct MissOut {
     pub targets: Vec<VarName>,
     pub sql: String,
+    /// 混合批写段级查询模板（读 `__SD_HCUR__` 并受 `[__SD_LO__, __SD_HI__)` 约束）。
+    pub seg_sql: Option<String>,
     pub binds: Vec<(String, BindSrc)>,
 }
 
@@ -96,6 +98,8 @@ pub(crate) struct ConversionPlan {
     /// miss 仿真标量出口（NO_DATA_FOUND 处理器赋值回填）：批写成功后
     /// 按程序序执行，返回行时写回帧变量。
     pub(crate) miss_outs: Vec<MissOut>,
+    /// 混合批写段结束后回写运行帧的查找同步查询（按查找程序序）。
+    pub(crate) hybrid_frame_syncs: Vec<super::hybrid::FrameSync>,
     /// 双臂路由（设计 v3.1 §12.3(a)）：`Some` 时本计划是 ELSE 臂（值域
     /// 补集），`route_guards` 必须为空——THEN 不可达改由运行期判别式
     /// 取值选臂证明。`None` = 今日单臂形态，行为逐字不变。
@@ -440,6 +444,7 @@ mod tests {
             route_guards: route,
             expr_guards: expr,
             miss_outs: Vec::new(),
+            hybrid_frame_syncs: Vec::new(),
             exc_guards: Vec::new(),
             hybrid: None,
             seg_sql: None,

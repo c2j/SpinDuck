@@ -259,16 +259,14 @@ fn miss_guards(
     // 守卫/段批写/重放共用，引擎另做游标流序位置校验（P0-3b）。
     // 仅 miss_emu 路径产出：dup 行 = TOO_MANY_ROWS 异常行，交解释器
     // 单行重放复现 handler 副作用。
-    let exc = format!(
-        "SELECT _cur.__sd_rn {} WHERE COALESCE(_b.__cnt, 0) > 1",
-        guard_scan(
-            lq,
-            table,
-            &format!("SELECT * FROM {}", crate::ir::set_oriented::SD_HCUR_TABLE),
-            dims,
-            filter
-        )
+    let hcur_scan = guard_scan(
+        lq,
+        table,
+        &format!("SELECT * FROM {}", crate::ir::set_oriented::SD_HCUR_TABLE),
+        dims,
+        filter,
     );
+    let exc = format!("SELECT _cur.__sd_rn {hcur_scan} WHERE COALESCE(_b.__cnt, 0) > 1");
     let mixed = format!(
         "SELECT CAST((COUNT(*) FILTER (WHERE _b.__cnt IS NULL) > 0 AND COUNT(*) FILTER (WHERE _b.__cnt IS NOT NULL) > 0) AS BIGINT) {scan}"
     );
@@ -301,6 +299,9 @@ fn miss_guards(
             pc: emu.pc,
             targets: emu.assigns.iter().map(|a| a.var.clone()).collect(),
             sql: format!("SELECT {exprs} {scan} WHERE _b.__cnt IS NULL LIMIT 1"),
+            seg_sql: Some(format!(
+                "SELECT {exprs} {hcur_scan} WHERE _b.__cnt IS NULL AND _cur.__sd_rn >= __SD_LO__ AND _cur.__sd_rn < __SD_HI__ ORDER BY _cur.__sd_rn DESC LIMIT 1"
+            )),
             binds,
         });
     }

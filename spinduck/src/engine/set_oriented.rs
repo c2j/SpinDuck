@@ -752,6 +752,7 @@ impl Engine {
                 self.ensure_hcur(hcur_name, plan, frame, spec, shared_rows_slice(&shared))?;
                 let n = self.exec_hybrid_segment(plan, frame, sink, seg_lo, e)?;
                 written += n;
+                self.sync_hybrid_segment_frame(plan, routine, frame, seg_lo, e)?;
                 self.commit_hybrid_segment(plan, n, sink)?;
             }
             let rspec = crate::runtime::interp::ReplaySpec {
@@ -790,6 +791,7 @@ impl Engine {
                 self.ensure_hcur(hcur_name, plan, frame, spec, shared_rows_slice(&shared))?;
                 let n = self.exec_hybrid_segment(plan, frame, sink, seg_lo, total as u64)?;
                 written += n;
+                self.sync_hybrid_segment_frame(plan, routine, frame, seg_lo, total as u64)?;
                 self.commit_hybrid_segment(plan, n, sink)?;
             }
             // 终止空 FETCH：游标属性（%NOTFOUND/%ROWCOUNT）对齐串行——
@@ -820,18 +822,8 @@ impl Engine {
                 }
             }
         }
-        // miss 仿真标量出口 + 尾提交：与普通 SO 同序同口径。
-        // 末段重放可能再次撤销物化表——出口查询前探测补齐。
-        self.ensure_so_materializations(plan, routine, frame, sink)?;
-        for mo in &plan.miss_outs {
-            let bm = crate::runtime::interp::resolve_binds(&mo.binds, frame)?;
-            let mut stream = self.ex.query(&mo.sql, &bm)?;
-            if let Some(row) = stream.fetch_many(1).into_iter().next() {
-                for (var, val) in mo.targets.iter().zip(row) {
-                    frame.set(var, val);
-                }
-            }
-        }
+        // 尾提交：每个批写段已完成查找变量与 miss_outs 的游标保序回写，
+        // 不再在循环尾部无条件重放 miss_outs（避免覆盖更晚异常行 OUT 输出）。
         self.commit_region_tail(plan, written, sink)?;
         // CloseCursor：exit_pc==close_pc 时补执行 CLOSE 指令；
         // exit_pc==close_pc+1 时串行 EXIT 本就跳过 CLOSE，游标保持打开
@@ -1269,6 +1261,14 @@ fn substitute_hcur(plan: &ConversionPlan, name: &str) -> ConversionPlan {
     }
     for (sql, _) in &mut p.exc_guards {
         *sql = sql.replace(crate::ir::set_oriented::SD_HCUR_TABLE, name);
+    }
+    for s in &mut p.hybrid_frame_syncs {
+        s.sql = s.sql.replace(crate::ir::set_oriented::SD_HCUR_TABLE, name);
+    }
+    for mo in &mut p.miss_outs {
+        if let Some(seg) = &mut mo.seg_sql {
+            *seg = seg.replace(crate::ir::set_oriented::SD_HCUR_TABLE, name);
+        }
     }
     p
 }
