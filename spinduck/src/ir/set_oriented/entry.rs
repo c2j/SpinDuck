@@ -48,10 +48,18 @@ pub(crate) struct MissOut {
     /// 查找 pc：同目标多出口的裁决键第二分量。
     pub pc: usize,
     pub targets: Vec<VarName>,
+    /// 非混合出口查询：`_cur` 行源为精确游标行集外包 0 基 `__sd_rn`（仅
+    /// 纯非 hybrid 计划执行），绑定取 `binds`。
     pub sql: String,
-    /// 混合批写段级查询模板（读 `__SD_HCUR__` 并受 `[__SD_LO__, __SD_HI__)` 约束）。
+    /// 混合出口查询模板：读 `__SD_HCUR__`，段谓词由 `__SD_RANGE__` 占位符
+    /// 承载（引擎按扫描区间替换：段 = ` AND _cur.__sd_rn >= lo AND
+    /// _cur.__sd_rn < hi`，全行 = 空串），绑定取 `seg_binds`。
     pub seg_sql: Option<String>,
+    /// 供 `sql` 的绑定（`duckdb-rs` 同时拒绝缺失与多余参数，两条 SQL 的
+    /// 占位符集合不同，不可共用）。
     pub binds: Vec<(String, BindSrc)>,
+    /// 供 `seg_sql` 的绑定。
+    pub seg_binds: Vec<(String, BindSrc)>,
 }
 
 /// 结构准入与 SQL 生成的产物；入口守卫与后缀组装消费它。

@@ -2,6 +2,23 @@
 
 use super::{shape, Table};
 
+/// 游标精确行集（含 WHERE）：verbatim 游标即原文；普通游标为
+/// `sd_cur_scan + WHERE {filter}`。非混合批写 CTE（`sd_cur_cte`）、混合
+/// 物化（`sd_cur_rows`）与 miss_out 非混合出口共用同一行集口径——产值型
+/// 查询必须限定在真实游标行集内（入口拒绝型守卫另用省略 WHERE 的保守超集）。
+pub(in crate::ir::set_oriented) fn cursor_rows(select: &shape::Select, source: &Table) -> String {
+    match &select.verbatim {
+        Some(v) => v.clone(),
+        None => {
+            let where_clause = match &select.filter {
+                Some(f) => format!(" WHERE {f}"),
+                None => String::new(),
+            };
+            format!("{}{where_clause}", super::sd_cur_scan(select, source))
+        }
+    }
+}
+
 /// `sd_cur` 行集带 0 基 `__sd_rn` 的物化 SELECT（混合调度单次物化
 /// 与 CTE 形态共用同一编号口径）。`ROW_NUMBER()` 行序由**全列规范化
 /// `ORDER BY`** 决定：序由内容唯一决定——GROUP BY 游标的分组键是输出
@@ -9,15 +26,7 @@ use super::{shape, Table};
 /// （`ensure_hcur` 回灌路径之外的入口物化）共用同一文本；投影列为空
 /// 时退回无序形态（调用方 `hcur_order_ok` 仍以冻结行集兜底）。
 pub(in crate::ir::set_oriented) fn sd_cur_rows(select: &shape::Select, source: &Table) -> String {
-    let inner = if let Some(v) = &select.verbatim {
-        v.clone()
-    } else {
-        let where_clause = match &select.filter {
-            Some(f) => format!(" WHERE {f}"),
-            None => String::new(),
-        };
-        format!("{}{where_clause}", super::sd_cur_scan(select, source))
-    };
+    let inner = cursor_rows(select, source);
     let order = select
         .columns
         .iter()
@@ -43,16 +52,7 @@ pub(super) fn sd_cur_cte(select: &shape::Select, source: &Table, rn: bool) -> St
             crate::ir::set_oriented::SD_HCUR_TABLE
         );
     }
-    let inner = if let Some(v) = &select.verbatim {
-        v.clone()
-    } else {
-        let where_clause = match &select.filter {
-            Some(f) => format!(" WHERE {f}"),
-            None => String::new(),
-        };
-        format!("{}{where_clause}", super::sd_cur_scan(select, source))
-    };
-    format!("sd_cur AS ({inner})")
+    format!("sd_cur AS ({})", cursor_rows(select, source))
 }
 
 /// 内核域坏行守卫：`COUNT(*)` 统计 DECIMAL 算术值域守卫不成立的行。

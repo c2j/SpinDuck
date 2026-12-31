@@ -1,40 +1,123 @@
 //! 混合批写段 `Frame` 查找同步 SQL 构造（#65 尾注独立正确性修复）：
 //! 每个批写段 `[lo, hi)` 执行完成后，按 `__sd_rn DESC LIMIT 1` 取回段内
-//! 最后一条生效行的查找目标值写回运行期 `Frame`（含精确 `NULL` 值语义），
-//! 并为前序 `filter_on_miss`（跳行查找）门控的 `miss_out` 补齐行集过滤
-//! ——门控对非混合 `sql` 与混合 `seg_sql` 同样注入：被前序跳行过滤的行
-//! 不得触发门控之后的 miss 回填（CE1 同目标双出口按 `(rn, pc)` 保序）。
+//! 最后一条生效行的查找目标值写回运行期 `Frame`（含精确 `NULL` 值语义）；
+//! 并装配 miss 仿真标量出口 `miss_out` 的非混合 `sql` 与混合 `seg_sql`
+//! ——`_cur` 行源按前序 `filter_on_miss`（跳行查找）门控过滤：被前序跳行
+//! 过滤的行不得触发门控之后的 miss 回填（CE1 同目标双出口按 `(rn, pc)`
+//! 保序）。全部结构化拼装，不对 SQL 文本做替换。
 
+use super::entry;
 use super::hybrid::FrameSync;
 use super::lookup::{typed_case, MissOut, ResolvedLookup};
-use super::{shape, BindSrc, VarName, SD_HCUR_TABLE};
+use super::{shape, BindSrc, VarName, SD_HCUR_TABLE, SD_RANGE_PLACEHOLDER};
 
-/// 统一装配计划的 `miss_out` 前序跳行门控与绑定，混合计划另构造批写段
-/// `Frame` 同步查询；非混合计划清空 `miss_out.seg_sql` 并返回空列表。
+/// 占位符绑定列表（按名）。
+type BindList = Vec<(String, BindSrc)>;
+
+/// miss_out 出口装配素材：精确游标行集（`cursor_rows`，含 WHERE）与计划
+/// 全量绑定。
+pub(super) struct MissOutCtx<'a> {
+    pub cursor_rows: &'a str,
+    pub plan_binds: &'a [(String, BindSrc)],
+}
+
+/// 统一装配计划的 miss_out 出口（非混合 `sql` 恒有；混合计划另带 `seg_sql`）
+/// 与按各 SQL 实际引用拆分的绑定；混合计划另构造批写段 `Frame` 同步查询。
+/// 返回 `(miss_outs 按查找程序序, frame_syncs)`。
 pub(super) fn prepare(
     hybrid_on: bool,
     projections: &[ResolvedLookup],
-    miss_outs: &mut [MissOut],
+    ctx: &MissOutCtx<'_>,
+) -> (Vec<entry::MissOut>, Vec<FrameSync>) {
+    let miss_outs = compose_miss_outs(projections, hybrid_on, ctx);
+    let syncs = if hybrid_on {
+        build_frame_syncs(projections, ctx.plan_binds)
+    } else {
+        Vec::new()
+    };
+    (miss_outs, syncs)
+}
+
+/// 按查找程序序逐条拼装 miss_out：`_cur` 行源 = 前序 `filter_on_miss`
+/// 跳行门控过滤后的行集（无前序跳行即原始行源）。非混合 `sql` 的行源为
+/// 精确游标行集外包 0 基 `__sd_rn`；混合 `seg_sql` 读 `__SD_HCUR__`，
+/// 段谓词由 `__SD_RANGE__` 占位符承载。
+fn compose_miss_outs(
+    projections: &[ResolvedLookup],
+    hybrid_on: bool,
+    ctx: &MissOutCtx<'_>,
+) -> Vec<entry::MissOut> {
+    let plain_src = rn_src(ctx.cursor_rows);
+    let mut prior_skips: Vec<&ResolvedLookup> = Vec::new();
+    let mut out = Vec::new();
+    for l in projections {
+        if let Some(raw) = &l.render.miss_out {
+            let rows = |base: &str| match prior_skips.is_empty() {
+                true => base.to_string(),
+                false => gated_cursor_rows(&prior_skips, projections, base),
+            };
+            let sql = miss_out_sql(&rows(&plain_src), &raw.join, &raw.exprs, "");
+            let seg_sql = hybrid_on.then(|| {
+                miss_out_sql(
+                    &rows(&hcur_rows()),
+                    &raw.join,
+                    &raw.exprs,
+                    SD_RANGE_PLACEHOLDER,
+                )
+            });
+            let (binds, seg_binds) = split_binds(&sql, seg_sql.as_deref(), raw, ctx.plan_binds);
+            out.push(entry::MissOut {
+                pc: raw.pc,
+                targets: raw.targets.clone(),
+                sql,
+                seg_sql,
+                binds,
+                seg_binds,
+            });
+        }
+        if l.filter_on_miss {
+            prior_skips.push(l);
+        }
+    }
+    out
+}
+
+/// 混合出口的 `_cur` 行源：引擎物化的 `sd_cur` 临时表（`__sd_rn` 已赋）。
+fn hcur_rows() -> String {
+    format!("SELECT * FROM {SD_HCUR_TABLE}")
+}
+
+/// miss_out 查询：`SELECT _cur.__sd_rn, {exprs} FROM ({rows}) _cur{join}
+/// WHERE _b.__cnt IS NULL{range} ORDER BY _cur.__sd_rn DESC LIMIT 1`——首列
+/// 为该出口最后一条 miss 行的游标序号。
+fn miss_out_sql(rows: &str, join: &str, exprs: &str, range: &str) -> String {
+    format!(
+        "SELECT _cur.__sd_rn, {exprs} FROM ({rows}) _cur{join} WHERE _b.__cnt IS NULL{range} ORDER BY _cur.__sd_rn DESC LIMIT 1"
+    )
+}
+
+/// 非混合 `_cur` 行源：精确游标行集外包 0 基 `__sd_rn`（与混合物化
+/// `sd_cur_rows` 同口径，按游标扫描序赋一次）。
+fn rn_src(cursor_rows: &str) -> String {
+    format!("SELECT *, ROW_NUMBER() OVER () - 1 AS __sd_rn FROM ({cursor_rows}) _rn")
+}
+
+/// 按 `sql` / `seg_sql` 各自实际引用的占位符拆分绑定（`duckdb-rs` 同时
+/// 拒绝缺失与多余参数，两条 SQL 占位符集合不同，不可共用）：
+/// `seg_binds` 先从基础绑定收集，再以 `sql` 过滤出 `binds`。门控谓词与
+/// 游标 WHERE 可引入前序跳行查找/游标查询的 `$v_` 形参绑定，按 token
+/// 出现情况从全量计划绑定补齐（与守卫 fill_binds 同口径）。
+fn split_binds(
+    sql: &str,
+    seg_sql: Option<&str>,
+    raw: &MissOut,
     plan_binds: &[(String, BindSrc)],
-) -> Vec<FrameSync> {
-    if !hybrid_on {
-        for m in miss_outs.iter_mut() {
-            m.seg_sql = None;
-        }
-    }
-    apply_skip_gates_to_miss_outs(projections, miss_outs);
-    for m in miss_outs.iter_mut() {
-        // 门控谓词可引入前序跳行查找的 `$v_` 形参绑定：按 token 出现
-        // 情况从全量绑定集补齐（与守卫 fill_binds 同口径）。
-        m.binds = collect_used_binds(&m.sql, plan_binds, &m.binds);
-        if let Some(seg) = &m.seg_sql {
-            m.binds = collect_used_binds(seg, plan_binds, &m.binds);
-        }
-    }
-    if !hybrid_on {
-        return Vec::new();
-    }
-    build_frame_syncs(projections, plan_binds)
+) -> (BindList, BindList) {
+    let seg_binds = seg_sql.map_or_else(Vec::new, |seg| {
+        collect_used_binds(seg, plan_binds, &raw.binds)
+    });
+    let binds = collect_used_binds(sql, plan_binds, &raw.binds);
+    (binds, seg_binds)
 }
 
 /// 为混合计划构造批写段 `Frame` 同步查询列表（按查找程序序）。
@@ -55,40 +138,6 @@ fn build_frame_syncs(
     }
     out
 }
-
-/// 若存在位于 `miss_out` 之前的 `filter_on_miss` 查找，为该 `miss_out` 的
-/// 非混合 `sql` 与混合 `seg_sql` 注入前序跳行门控，避免被前序跳行过滤
-/// 的行错误触发 miss 回填。`sql` 以 `_cur` 行源原文为锚点替换，`seg_sql`
-/// 以 `SELECT * FROM __SD_HCUR__` 为锚点替换。
-fn apply_skip_gates_to_miss_outs(projections: &[ResolvedLookup], miss_outs: &mut [MissOut]) {
-    let mut prior_skips: Vec<&ResolvedLookup> = Vec::new();
-    for l in projections {
-        if let Some(lmo) = &l.render.miss_out {
-            if !prior_skips.is_empty() {
-                if let Some(mo) = miss_outs.iter_mut().find(|m| m.pc == lmo.pc) {
-                    let gated = gated_cursor_rows(&prior_skips, projections, &mo.cur_src);
-                    mo.sql = mo.sql.replacen(
-                        &format!("FROM ({}) _cur", mo.cur_src),
-                        &format!("FROM ({gated}) _cur"),
-                        1,
-                    );
-                    if let Some(seg) = &mut mo.seg_sql {
-                        let hcur = format!("SELECT * FROM {SD_HCUR_TABLE}");
-                        *seg = seg.replacen(
-                            &hcur,
-                            &gated_cursor_rows(&prior_skips, projections, &hcur),
-                            1,
-                        );
-                    }
-                }
-            }
-        }
-        if l.filter_on_miss {
-            prior_skips.push(l);
-        }
-    }
-}
-
 fn build_one(
     l: &ResolvedLookup,
     all: &[ResolvedLookup],
