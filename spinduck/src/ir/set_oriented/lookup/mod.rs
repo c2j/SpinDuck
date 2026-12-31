@@ -180,7 +180,8 @@ pub(super) struct MissAssign {
 }
 
 /// 批写后标量出口（miss 仿真处理器赋值回填）：存在 miss 行时取回
-/// 处理器赋值结果写回帧；无 miss 行时变量保持批写前值。
+/// 处理器赋值结果写回帧；无 miss 行时变量保持批写前值。投影首列为最后
+/// 一条 miss 行的游标序号 `__sd_rn`，引擎据 `(rn, pc)` 裁决同目标多出口。
 #[derive(Clone)]
 pub(super) struct MissOut {
     /// 查找 pc：多个出口按程序序应用（后写覆盖先写）。
@@ -189,6 +190,8 @@ pub(super) struct MissOut {
     pub sql: String,
     /// 混合批写段级查询模板（读 `__SD_HCUR__` 并受 `[__SD_LO__, __SD_HI__)` 约束）。
     pub seg_sql: Option<String>,
+    /// `sql` 中 `_cur` 的游标行源原文（含 `__sd_rn`）：前序跳行门控注入的替换锚点。
+    pub cur_src: String,
     pub binds: Vec<(String, BindSrc)>,
 }
 

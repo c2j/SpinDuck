@@ -1,14 +1,16 @@
 //! 混合批写段 `Frame` 查找同步 SQL 构造（#65 尾注独立正确性修复）：
 //! 每个批写段 `[lo, hi)` 执行完成后，按 `__sd_rn DESC LIMIT 1` 取回段内
 //! 最后一条生效行的查找目标值写回运行期 `Frame`（含精确 `NULL` 值语义），
-//! 并为前序 `filter_on_miss`（跳行查找）门控的 `miss_out` 补齐段级行集过滤。
+//! 并为前序 `filter_on_miss`（跳行查找）门控的 `miss_out` 补齐行集过滤
+//! ——门控对非混合 `sql` 与混合 `seg_sql` 同样注入：被前序跳行过滤的行
+//! 不得触发门控之后的 miss 回填（CE1 同目标双出口按 `(rn, pc)` 保序）。
 
 use super::hybrid::FrameSync;
 use super::lookup::{typed_case, MissOut, ResolvedLookup};
 use super::{shape, BindSrc, VarName, SD_HCUR_TABLE};
 
-/// 统一装配混合计划的段级 `Frame` 同步与 `miss_out` 段模板/绑定；
-/// 非混合计划清空 `miss_out.seg_sql` 并返回空列表。
+/// 统一装配计划的 `miss_out` 前序跳行门控与绑定，混合计划另构造批写段
+/// `Frame` 同步查询；非混合计划清空 `miss_out.seg_sql` 并返回空列表。
 pub(super) fn prepare(
     hybrid_on: bool,
     projections: &[ResolvedLookup],
@@ -16,16 +18,21 @@ pub(super) fn prepare(
     plan_binds: &[(String, BindSrc)],
 ) -> Vec<FrameSync> {
     if !hybrid_on {
-        for m in miss_outs {
+        for m in miss_outs.iter_mut() {
             m.seg_sql = None;
         }
-        return Vec::new();
     }
     apply_skip_gates_to_miss_outs(projections, miss_outs);
-    for m in miss_outs {
+    for m in miss_outs.iter_mut() {
+        // 门控谓词可引入前序跳行查找的 `$v_` 形参绑定：按 token 出现
+        // 情况从全量绑定集补齐（与守卫 fill_binds 同口径）。
+        m.binds = collect_used_binds(&m.sql, plan_binds, &m.binds);
         if let Some(seg) = &m.seg_sql {
             m.binds = collect_used_binds(seg, plan_binds, &m.binds);
         }
+    }
+    if !hybrid_on {
+        return Vec::new();
     }
     build_frame_syncs(projections, plan_binds)
 }
@@ -50,17 +57,28 @@ fn build_frame_syncs(
 }
 
 /// 若存在位于 `miss_out` 之前的 `filter_on_miss` 查找，为该 `miss_out` 的
-/// `seg_sql` 注入前序跳行门控，避免被前序跳行过滤的行错误触发 miss 回填。
+/// 非混合 `sql` 与混合 `seg_sql` 注入前序跳行门控，避免被前序跳行过滤
+/// 的行错误触发 miss 回填。`sql` 以 `_cur` 行源原文为锚点替换，`seg_sql`
+/// 以 `SELECT * FROM __SD_HCUR__` 为锚点替换。
 fn apply_skip_gates_to_miss_outs(projections: &[ResolvedLookup], miss_outs: &mut [MissOut]) {
     let mut prior_skips: Vec<&ResolvedLookup> = Vec::new();
     for l in projections {
         if let Some(lmo) = &l.render.miss_out {
             if !prior_skips.is_empty() {
                 if let Some(mo) = miss_outs.iter_mut().find(|m| m.pc == lmo.pc) {
+                    let gated = gated_cursor_rows(&prior_skips, projections, &mo.cur_src);
+                    mo.sql = mo.sql.replacen(
+                        &format!("FROM ({}) _cur", mo.cur_src),
+                        &format!("FROM ({gated}) _cur"),
+                        1,
+                    );
                     if let Some(seg) = &mut mo.seg_sql {
-                        let filtered = filtered_hcur_subquery(&prior_skips, projections);
-                        *seg =
-                            seg.replacen(&format!("SELECT * FROM {SD_HCUR_TABLE}"), &filtered, 1);
+                        let hcur = format!("SELECT * FROM {SD_HCUR_TABLE}");
+                        *seg = seg.replacen(
+                            &hcur,
+                            &gated_cursor_rows(&prior_skips, projections, &hcur),
+                            1,
+                        );
                     }
                 }
             }
@@ -127,7 +145,13 @@ fn build_one(
     }
 }
 
-fn filtered_hcur_subquery(skips: &[&ResolvedLookup], all: &[ResolvedLookup]) -> String {
+/// 前序跳行门控过滤后的游标行集：`cursor_rows`（物化表读取或带
+/// `__sd_rn` 的游标扫描）为 `sd_cur` CTE，仅保留全部前序跳行查找命中的行。
+fn gated_cursor_rows(
+    skips: &[&ResolvedLookup],
+    all: &[ResolvedLookup],
+    cursor_rows: &str,
+) -> String {
     let mut ctes = Vec::new();
     let mut joins = Vec::new();
     let mut preds = Vec::with_capacity(skips.len());
@@ -135,7 +159,7 @@ fn filtered_hcur_subquery(skips: &[&ResolvedLookup], all: &[ResolvedLookup]) -> 
         register_lookup(s, all, &mut ctes, &mut joins);
         preds.push(format!("({})", s.render.hit));
     }
-    let with = std::iter::once(format!("sd_cur AS (SELECT * FROM {SD_HCUR_TABLE})"))
+    let with = std::iter::once(format!("sd_cur AS ({cursor_rows})"))
         .chain(ctes)
         .collect::<Vec<_>>()
         .join(", ");

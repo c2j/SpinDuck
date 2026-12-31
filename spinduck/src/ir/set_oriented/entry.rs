@@ -40,10 +40,13 @@ pub(crate) struct ViewPrelude {
 }
 
 /// 批写后标量出口（miss 仿真处理器赋值回填）：批写成功后、后缀续跑
-/// 前执行；返回行时把各列值按 `targets` 顺序写回帧，无行保持批写前值。
-/// 多个出口按查找程序序应用（后写覆盖先写）。
+/// 前执行；返回行首列为触发行游标序号 `__sd_rn`、其后各列按 `targets`
+/// 顺序写回帧，无行保持批写前值。同目标变量的多个出口按 `(rn, pc)`
+/// 字典序最大者胜出（游标行号靠后者胜出，同行内 pc 靠后者胜出）。
 #[derive(Clone)]
 pub(crate) struct MissOut {
+    /// 查找 pc：同目标多出口的裁决键第二分量。
+    pub pc: usize,
     pub targets: Vec<VarName>,
     pub sql: String,
     /// 混合批写段级查询模板（读 `__SD_HCUR__` 并受 `[__SD_LO__, __SD_HI__)` 约束）。
@@ -96,7 +99,7 @@ pub(crate) struct ConversionPlan {
     /// 全定义预筛全部源行，任一行结果为 NULL（坏输入或 NULL 输入）即退回。
     pub(super) expr_guards: Vec<BoundGuard>,
     /// miss 仿真标量出口（NO_DATA_FOUND 处理器赋值回填）：批写成功后
-    /// 按程序序执行，返回行时写回帧变量。
+    /// 执行，返回行时写回帧变量；同目标多出口按 `(rn, pc)` 最大者胜出。
     pub(crate) miss_outs: Vec<MissOut>,
     /// 混合批写段结束后回写运行帧的查找同步查询（按查找程序序）。
     pub(crate) hybrid_frame_syncs: Vec<super::hybrid::FrameSync>,

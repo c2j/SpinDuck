@@ -1,6 +1,7 @@
 //! 调用事务内的集合化选择：前缀先执行 → 入口守卫 → 批写或原样续跑
 //! （设计 §4.5-2 五步运行状态机；关闭时保持原始执行路径）。
 
+use super::hybrid_sync::MissOutScan;
 use super::Engine;
 use crate::catalog::CompiledRoutine;
 use crate::error::EngineError;
@@ -372,17 +373,12 @@ impl Engine {
                 }
                 let exec_plan = hcur.as_ref().map_or(arm_plan, |(_, hp)| hp);
                 let rows = self.exec_region_sql(exec_plan, frame, sink)?;
-                // miss 仿真标量出口：NO_DATA_FOUND 处理器赋值回填——
-                // 存在 miss 行时取回逐行（均匀性已由入口守卫证明）
-                // 处理器赋值结果写回帧；无 miss 行保持批写前值。
-                for mo in &exec_plan.miss_outs {
-                    let bm = crate::runtime::interp::resolve_binds(&mo.binds, frame)?;
-                    let mut stream = self.ex.query(&mo.sql, &bm)?;
-                    if let Some(row) = stream.fetch_many(1).into_iter().next() {
-                        for (var, val) in mo.targets.iter().zip(row) {
-                            frame.set(var, val);
-                        }
-                    }
+                // miss 仿真标量出口：NO_DATA_FOUND 处理器赋值回填——存在
+                // miss 行时取回逐行（均匀性已由入口守卫证明）处理器赋值结果
+                // 写回帧；无 miss 行保持批写前值。同目标变量的多个出口按
+                // `(rn, pc)` 最大者胜出（游标保序，CE1）。
+                for (var, val) in self.miss_out_winners(exec_plan, frame, MissOutScan::Full)? {
+                    frame.set(&var, val);
                 }
                 self.commit_region_tail(exec_plan, rows, sink)?;
                 if let Some((name, _)) = &hcur {

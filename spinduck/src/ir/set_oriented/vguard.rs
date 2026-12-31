@@ -295,17 +295,29 @@ fn miss_guards(
             ),
             binds.clone(),
         ));
+        // 出口投影首列 `_cur.__sd_rn`（最后一条 miss 行的游标序号），引擎据
+        // `(rn, pc)` 裁决同目标多出口；非混合行源外包 0 基 `__sd_rn`（与
+        // 混合物化 `sd_cur_rows` 同口径，按游标扫描序赋一次）。
+        let out_scan = guard_scan(lq, table, &rn_src(cur_scan), dims, filter);
         out = Some(MissOut {
             pc: emu.pc,
             targets: emu.assigns.iter().map(|a| a.var.clone()).collect(),
-            sql: format!("SELECT {exprs} {scan} WHERE _b.__cnt IS NULL LIMIT 1"),
+            sql: format!(
+                "SELECT _cur.__sd_rn, {exprs} {out_scan} WHERE _b.__cnt IS NULL ORDER BY _cur.__sd_rn DESC LIMIT 1"
+            ),
             seg_sql: Some(format!(
-                "SELECT {exprs} {hcur_scan} WHERE _b.__cnt IS NULL AND _cur.__sd_rn >= __SD_LO__ AND _cur.__sd_rn < __SD_HI__ ORDER BY _cur.__sd_rn DESC LIMIT 1"
+                "SELECT _cur.__sd_rn, {exprs} {hcur_scan} WHERE _b.__cnt IS NULL AND _cur.__sd_rn >= __SD_LO__ AND _cur.__sd_rn < __SD_HI__ ORDER BY _cur.__sd_rn DESC LIMIT 1"
             )),
+            cur_src: rn_src(cur_scan),
             binds,
         });
     }
     (Some(dup), guards, out, Some((exc, lq.filter_binds.clone())))
+}
+
+/// miss_out 非混合出口的 `_cur` 行源：`cur_scan` 外包 0 基 `__sd_rn`（按游标扫描序赋一次）。
+fn rn_src(cur_scan: &str) -> String {
+    format!("SELECT *, ROW_NUMBER() OVER () - 1 AS __sd_rn FROM ({cur_scan}) _rn")
 }
 
 /// 守卫共用的 FROM..ON 尾段：`(cur_scan) _cur LEFT JOIN`（维度分组

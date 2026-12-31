@@ -28,7 +28,7 @@ mod shape;
 mod vguard;
 mod viewdep;
 
-pub(crate) use entry::{entry_ok, exc_rows, ConversionPlan, Discriminator, FnPrelude};
+pub(crate) use entry::{entry_ok, exc_rows, ConversionPlan, Discriminator, FnPrelude, MissOut};
 pub(crate) use hybrid::HybridSpec;
 
 use super::{AssignTarget, BinOp, BindSrc, CursorSource, IrExpr, IrProg, IrStmt, VarName};

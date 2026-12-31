@@ -529,6 +529,7 @@ fn finish(
         miss_outs: miss_outs
             .into_iter()
             .map(|m| entry::MissOut {
+                pc: m.pc,
                 targets: m.targets,
                 sql: m.sql,
                 seg_sql: m.seg_sql,

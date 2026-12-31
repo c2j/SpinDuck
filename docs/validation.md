@@ -6591,3 +6591,29 @@ fold 与 ast.rs MOD 分支同口径分流：
   - `cargo clippy --all-features --tests -- -D warnings` → exit 0；
   - `cargo test --features cli` → exit 0（78 suites，1501 passed / 0 failed / 1 ignored）；
   - `cargo test --features "cli,gauss" --lib` → exit 0（912 passed / 0 failed / 0 ignored）。
+
+## V64. CE1：同目标双 `miss_outs` 跨 `filter_on_miss` 按 `(rn, pc)` 保序（2026-12-31）
+
+- **根因复现**（`origin/main` @ `50d702d`，含 PR #71–#74）：同一 OUT 变量（`p_o_msg`）被两个 NO_DATA_FOUND 处理器赋值（L1 在前、L3 在后），中间夹跳行门控 `gate_para`（`WHEN OTHERS THEN CONTINUE`）。行 2 过门控同时触发 L1/L3，行 3 被门控跳过仅触发 L1——真解释器最终 `p_o_msg='miss:L1'`。
+  - **非 hybrid 普通 SO 路径**（含"空异常集 → 全行批写"形态）：`adjudicate_region` 的 `miss_outs` 循环按静态 `pc` 序逐条执行 `miss_out.sql`，`sql` 既无游标序号也无 `ORDER BY`（`… WHERE _b.__cnt IS NULL LIMIT 1` 取任意 miss 行），且**未注入前序跳行门控**——L3 出口把被门控跳过的行 3 也算作 miss 行，后写的 `'miss:L3'` 覆盖了行 3 触发的 `'miss:L1'`；
+  - **duplicate hybrid 路径**：`sync_hybrid_segment_frame` 段级 `seg_sql` 已有 `ORDER BY _cur.__sd_rn DESC LIMIT 1` 与门控过滤（PR #63/#74），但执行层仍按 `pc` 序无条件逐条写回——L1 出口（最后 miss 行 rn=2）与 L3 出口（门控后最后 miss 行 rn=1）不做 `(rn, pc)` 比较，后 pc 的 `'miss:L3'` 覆盖了更大 rn 的 `'miss:L1'`。
+- **语义不变量**：同一扫描区间（非 hybrid 为全游标，hybrid 为每段 `[lo, hi)`）内，针对同一目标变量 `var` 的全部 `miss_out` 触发记录，最终生效值按字典序最大 `(cursor_rn, stmt_pc)` 胜出——游标行号靠后者胜出；同行内语句 `pc` 靠后者胜出；同一出口内按 `targets` 原序后写覆盖先写。单出口或无同目标冲突时行为与既有口径逐字一致（`mixed`/`uniform` 守卫保证单出口内 miss 值均匀，故裁决只需取每个出口的最后 miss 行 rn）。
+- **最小修复**（8 文件，+141/−40；`engine/set_oriented.rs` 1294→1290 净减 4 行）：
+  - `ir/set_oriented/vguard.rs`（687→699）：`miss_guards` 的非混合 `sql` 改为投影首列 `_cur.__sd_rn` + `ORDER BY _cur.__sd_rn DESC LIMIT 1`，行源经新增 `rn_src` 外包 `ROW_NUMBER() OVER () - 1 AS __sd_rn`（与混合物化 `sd_cur_rows` 同口径，按游标扫描序赋一次）；混合 `seg_sql` 同样投影 `_cur.__sd_rn`；
+  - `ir/set_oriented/{lookup/mod,entry}.rs`：`lookup::MissOut` 新增 `cur_src`（`_cur` 行源原文，门控注入锚点）；`entry::MissOut` 新增 `pc`（裁决键第二分量）；
+  - `ir/set_oriented/hybrid_sync.rs`（207→231）：`prepare` 对非 hybrid 计划同样调用 `apply_skip_gates_to_miss_outs`，门控以 `FROM (<cur_src>) _cur` 为锚点注入非混合 `sql`（混合 `seg_sql` 仍以 `SELECT * FROM __SD_HCUR__` 为锚点）；`filtered_hcur_subquery` 泛化为 `gated_cursor_rows(…, cursor_rows)`；两条 SQL 均按 token 从全量绑定集补齐 `$v_` 形参绑定（门控谓词可引入前序跳行查找的绑定）；
+  - `ir/set_oriented/{generate,mod}.rs`：`entry::MissOut { pc, .. }` 装配；`MissOut` re-export；
+  - `engine/hybrid_sync.rs`（75→133）：新增 `Engine::miss_out_winners(plan, frame, MissOutScan)`——逐条执行出口查询取回 `(rn, vals…)`，按目标变量以 `(rn, pc)` 字典序最大者胜出（`BTreeMap<VarName, ((i64, usize), SpinValue)>`，`*k <= key` 即替换以兼容同出口重复目标）；`sync_hybrid_segment_frame` 的 `miss_outs` 循环改调该函数（`Segment(lo, hi)`）；
+  - `engine/set_oriented.rs`：`adjudicate_region` 的 `miss_outs` 循环改调 `miss_out_winners(…, Full)`，保持 `frame.set` 不经 coerce（既有口径）。出口查询仍无 trace 埋点（与改前一致）。
+- **TDD 先红后绿**（新增 `spinduck/tests/set_oriented_miss_outs_order_regression.rs`，696 行，10 个用例，全数 `On` vs `Off` 逐值对账并显式断言进入 `Converted` 的具体形态；改前在 `origin/main` 原码上实测 4 红 / 6 绿 → 改后 10 绿）：
+  - 改前红 4 个：`should_keep_gated_out_row_miss_out_in_plain_so`（CE1c；全行批写与 `batch_commit=true` 纯非 hybrid 两形态）`On {"p_o_msg": Str("miss:L3")}` vs `Off {"p_o_msg": Str("miss:L1")}`；`should_keep_gated_out_row_miss_out_in_duplicate_hybrid`（CE1；1 段批写 + 1 次重放）同样 `Str("miss:L3")` vs `Str("miss:L1")`；`should_sync_resolved_miss_out_to_trailing_duplicate_replay`（首尾 dup、中段 `[S1, S2]` 批写 + 2 次重放）尾行 dup 处理器读到 `p_o_seen = Str("miss:L3|dup0:S4")` vs Off `Str("miss:L1|dup0:S4")`；`should_keep_in_param_bind_in_gated_miss_out_sql`（处理器赋值引用 IN 形参，出口 SQL 携 `$v_p_i_tag` 帧绑定；三形态）`Str("T:miss:L3")` vs `Str("T:miss:L1")` → 改后全绿；
+  - 行为锁定绿 6 个（改前改后均绿，锁定 `(rn, pc)` 裁决的另两个分支与不干涉面）：`should_let_later_pc_win_on_same_row_{plain_so,duplicate_hybrid}`（同行双 miss_out，同 rn 下后 pc 的 `'miss:L3'` 胜出）、`should_let_larger_rn_win_across_gate_{plain_so,duplicate_hybrid}`（反向行序：行 3 过门控同时触发 L1/L3，更大 rn 的 `'miss:L3'` 胜出）、`should_keep_distinct_targets_independently_{plain_so,duplicate_hybrid}`（L1 写 `p_o_a`、L3 写 `p_o_b`，互不干扰）；
+  - 生成 SQL 实测（CE1c）：L1 出口 `SELECT _cur.__sd_rn, 'miss:L1' FROM (SELECT *, ROW_NUMBER() OVER () - 1 AS __sd_rn FROM (SELECT seq, security_id, tag FROM cur_rows ORDER BY seq) _rn) _cur LEFT JOIN (… miss_para … GROUP BY …) _b ON … WHERE _b.__cnt IS NULL ORDER BY _cur.__sd_rn DESC LIMIT 1`；L3 出口 `_cur` 行源替换为 `WITH sd_cur AS (…同上…), sd_lk3 AS (… gate_para …) SELECT sd_cur.* FROM sd_cur LEFT JOIN sd_lk3 ON … WHERE (sd_lk3.sd_cnt = 1)`；hybrid 段模板同形，读 `__sd_hcur_N` 并带 `__sd_rn >= lo AND __sd_rn < hi`。
+- **本地全门禁**（`spinduck/`）：
+  - `cargo audit`（含 `.github/workflows/ci.yml` 全部 7 项构建期 `zip` `--ignore`）→ exit 0（0 vulnerabilities，7 allowed warnings）；
+  - `cargo fmt --all -- --check` → exit 0；
+  - `cargo clippy --all-features --tests -- -D warnings` → exit 0；
+  - `cargo test --features cli` → exit 0（79 suites，1519 passed / 0 failed / 1 ignored——`guard_set_oriented_hybrid_hcur.rs` 既有 `#[ignore]`；PR #74 的 8 个 duplicate hybrid 用例全绿）；
+  - `cargo test --features "cli,gauss" --lib` → exit 0（924 passed / 0 failed / 0 ignored）。
+- **规模登记**：`vguard.rs` 699/700 行；`miss_guards` 76 行（改前已 69 行超 60 行上限，本次 +7），建议后续 PR 把 miss 仿真守卫组（`miss_guards`/`guard_scan`/`rn_src`/`guard_sql`）拆到 `vguard/miss.rs`。`lookup/mod.rs`（771 行）与 `engine/set_oriented.rs`（1290 行）为既有超限文件，本次分别 +3 / −4。
+- **未触碰**：`docs/validation.md` L5444/L5726 的 PR #63 旧冲突标记原样保留（独立下一个 PR）。
