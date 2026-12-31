@@ -125,7 +125,7 @@ pub fn compile_project_admit_with_source(
 
 fn locate_project(opts: &ProjectCompile) -> Result<(ProjectConfig, Vec<String>), EngineError> {
     let start = match &opts.dir {
-        Some(path) => path.clone(),
+        Some(path) => crate::project::abs_clean_path(path)?,
         None => std::env::current_dir().map_err(|e| EngineError::env(12, format!("cwd: {e}")))?,
     };
     let mut project = ProjectConfig::locate(&start)?;

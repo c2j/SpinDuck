@@ -165,3 +165,294 @@ fn should_refuse_sync_when_project_has_no_entry_declarations() {
         "没有 [[entry]] 声明不得落快照：运行态不能声称一个没被点名的可调用面"
     );
 }
+
+// ------------------------------------------------------------ issue #40 回归
+
+const CODEWEB_TOML: &str = "[project]\n\
+name = \"cw\"\n\
+\n\
+[analysis]\n\
+paths = [\"sql/\"]\n\
+\n\
+[store]\n\
+path = \".codeweb/store.bincode\"\n\
+format = \"bincode\"\n";
+
+const FULL_PROJECT_TOML: &str = r#"[project]
+name = "abs-check"
+kernel = "1.5.5"
+
+[paths]
+ddl = "sql/ddl"
+routines = "sql/routines"
+stubs = ["sql/stubs"]
+rules = ["rules/spinduck-rules.toml"]
+probes = "probes"
+datasets = "cases/datasets"
+baselines = "cases/baselines"
+home = ".spinduck"
+
+[cases]
+include = ["cases/*.case.toml"]
+
+[[entry]]
+routine = "pkg_a.prc_x"
+"#;
+
+fn cli_in(cwd: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_spinduck"));
+    cmd.current_dir(cwd).args(args);
+    for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("SPINDUCK_")) {
+        cmd.env_remove(key);
+    }
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("无法启动被测二进制 {e}"));
+    (
+        out.status.code().expect("子进程被信号终止"),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn assert_abs_clean(text: &str, label: &str) {
+    let p = std::path::Path::new(text);
+    assert!(p.is_absolute(), "{label} 必须是绝对路径：{text}");
+    assert!(
+        text != "." && !text.starts_with("./"),
+        "{label} 不得为相对路径：{text}"
+    );
+    assert!(
+        !p.components().any(|c| matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )),
+        "{label} 不得含 `.` 或 `..` 相对段：{text}"
+    );
+}
+
+#[test]
+fn should_absolutize_all_paths_when_syncing_with_dot_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let root = root.as_path();
+    write(root, "spinduck.toml", FULL_PROJECT_TOML);
+    write(root, "codeweb.toml", CODEWEB_TOML);
+    write(root, "sql/routines/pkg_a.sql", PACKAGE_X);
+    write(root, "sql/ddl/t.sql", "CREATE TABLE t(a INT);\n");
+    write(
+        root,
+        "sql/stubs/s.sql",
+        "CREATE OR REPLACE PACKAGE ps AS END;\n",
+    );
+    write(root, "rules/spinduck-rules.toml", "[functions]\n");
+    write(
+        root,
+        "cases/a.case.toml",
+        "[case]\nname = \"a\"\nkind = \"function\"\nroutine = \"pkg_a.prc_x\"\n\
+         [[case.scenarios]]\nwhy = \"ok\"\nargs = []\n",
+    );
+
+    let (code, out, err) = cli_in(
+        root,
+        &["compile", "--dir", ".", "--sync-manifest", "--analyze"],
+    );
+    assert_eq!(err, "", "{err}");
+    assert_eq!(code, EXIT_OK, "{out}");
+
+    let snap_path = root.join(".spinduck/conf/spinduck.runtime.toml");
+    let snap_text = std::fs::read_to_string(&snap_path).unwrap();
+    let doc: toml::Value = toml::from_str(&snap_text).unwrap();
+
+    let source = doc["runtime"]["source"].as_str().unwrap();
+    assert_abs_clean(source, "runtime.source");
+    assert_eq!(std::path::Path::new(source), root, "{snap_text}");
+
+    for (key, expected) in [
+        ("ddl", root.join("sql/ddl")),
+        ("routines", root.join("sql/routines")),
+        ("probes", root.join("probes")),
+        ("datasets", root.join("cases/datasets")),
+        ("baselines", root.join("cases/baselines")),
+        ("home", root.join(".spinduck")),
+    ] {
+        let val = doc["paths"][key].as_str().unwrap();
+        assert_abs_clean(val, &format!("paths.{key}"));
+        assert_eq!(std::path::Path::new(val), expected, "{snap_text}");
+    }
+    for (key, expected) in [
+        ("stubs", root.join("sql/stubs")),
+        ("rules", root.join("rules/spinduck-rules.toml")),
+    ] {
+        let arr = doc["paths"][key].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "{key}: {snap_text}");
+        let val = arr[0].as_str().unwrap();
+        assert_abs_clean(val, &format!("paths.{key}[0]"));
+        assert_eq!(std::path::Path::new(val), expected, "{snap_text}");
+    }
+
+    let includes = doc["cases"]["include"].as_array().unwrap();
+    assert_eq!(includes.len(), 1, "{snap_text}");
+    let inc = includes[0].as_str().unwrap();
+    assert_abs_clean(inc, "cases.include[0]");
+    assert_eq!(
+        std::path::Path::new(inc),
+        root.join("cases/*.case.toml"),
+        "{snap_text}"
+    );
+}
+
+#[test]
+fn should_reload_and_resync_runtime_dir_from_relative_and_foreign_cwd() {
+    let ws = tempfile::tempdir().unwrap();
+    let ws_root = ws.path().canonicalize().unwrap();
+    let proj = ws_root.join("proj");
+    let elsewhere = ws_root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+
+    write(&proj, "spinduck.toml", FULL_PROJECT_TOML);
+    write(&proj, "codeweb.toml", CODEWEB_TOML);
+    write(&proj, "sql/routines/pkg_a.sql", PACKAGE_X);
+    write(&proj, "sql/ddl/t.sql", "CREATE TABLE t(a INT);\n");
+    write(&proj, "rules/spinduck-rules.toml", "[functions]\n");
+    write(
+        &proj,
+        "cases/a.case.toml",
+        "[case]\nname = \"a\"\nkind = \"function\"\nroutine = \"pkg_a.prc_x\"\n\
+         [[case.scenarios]]\nwhy = \"ok\"\nargs = []\n",
+    );
+
+    // 从父目录用相对 --dir proj 同步运行态快照
+    let (code1, out1, err1) = cli_in(
+        &ws_root,
+        &["compile", "--dir", "proj", "--sync-manifest", "--analyze"],
+    );
+    assert_eq!(err1, "", "{err1}");
+    assert_eq!(code1, EXIT_OK, "{out1}");
+    let home = proj.join(".spinduck");
+    let snap_path = home.join("conf/spinduck.runtime.toml");
+    let before = std::fs::read_to_string(&snap_path).unwrap();
+
+    // 在项目目录内以相对 --dir .spinduck 重新加载并同步
+    let (code2, out2, err2) = cli_in(&proj, &["compile", "--dir", ".spinduck", "--sync-manifest"]);
+    assert_eq!(err2, "", "{err2}");
+    assert_eq!(code2, EXIT_OK, "{out2}");
+    let expected_line = format!(
+        "manifest: {} (未改写：本目录即运行态快照)",
+        snap_path.display()
+    );
+    assert!(
+        out2.contains(&expected_line),
+        "运行态目录不得回写且路径须准确：{out2}"
+    );
+    assert!(
+        !out2.contains(".spinduck/./.spinduck")
+            && !out2.contains(".spinduck/.spinduck")
+            && !out2.contains(".spinduck/proj/.spinduck"),
+        "不得出现嵌套 home 路径错位：{out2}"
+    );
+    assert_eq!(std::fs::read_to_string(&snap_path).unwrap(), before);
+
+    // 切换到无关临时 cwd 后仍可从运行态目录自足加载并解析全部资产
+    let (code3, out3, err3) = cli_in(
+        &elsewhere,
+        &[
+            "compile",
+            "--dir",
+            home.to_str().unwrap(),
+            "--sync-manifest",
+        ],
+    );
+    assert_eq!(err3, "", "{err3}");
+    assert_eq!(code3, EXIT_OK, "{out3}");
+    assert!(
+        out3.contains(&expected_line),
+        "无关 cwd 下运行态目录须自足且路径准确：{out3}"
+    );
+    assert!(
+        !out3.contains(".spinduck/./.spinduck")
+            && !out3.contains(".spinduck/.spinduck")
+            && !out3.contains(".spinduck/proj/.spinduck"),
+        "{out3}"
+    );
+
+    let loaded = spinduck_core::project::ProjectConfig::load(&home).unwrap();
+    assert_eq!(loaded.root, proj);
+    assert_eq!(loaded.home_dir, home);
+    assert_eq!(
+        loaded.ddl_files().unwrap(),
+        vec![proj.join("sql/ddl/t.sql")]
+    );
+    assert_eq!(
+        loaded.routine_files().unwrap(),
+        vec![proj.join("sql/routines/pkg_a.sql")]
+    );
+    assert_eq!(
+        loaded.case_files().unwrap(),
+        vec![proj.join("cases/a.case.toml")]
+    );
+}
+
+#[test]
+fn should_absolutize_nonexistent_and_glob_and_relative_case_includes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_root = tmp.path().canonicalize().unwrap();
+    let proj = tmp_root.join("proj");
+    write(
+        &proj,
+        "spinduck.toml",
+        r#"[project]
+name = "cases-check"
+kernel = "1.5.5"
+
+[cases]
+include = [
+  "cases/*.case.toml",
+  "./sub/./*.case.toml",
+  "missing/dir/*.case.toml",
+  "../sibling/*.case.toml",
+]
+
+[[entry]]
+routine = "pkg_a.prc_x"
+"#,
+    );
+    write(&proj, "codeweb.toml", CODEWEB_TOML);
+    write(&proj, "sql/routines/pkg_a.sql", PACKAGE_X);
+
+    let (code, out, err) = cli_in(
+        &proj,
+        &["compile", "--dir", ".", "--sync-manifest", "--analyze"],
+    );
+    assert_eq!(err, "", "{err}");
+    assert_eq!(code, EXIT_OK, "{out}");
+
+    let snap_text =
+        std::fs::read_to_string(proj.join(".spinduck/conf/spinduck.runtime.toml")).unwrap();
+    let doc: toml::Value = toml::from_str(&snap_text).unwrap();
+    let includes: Vec<&str> = doc["cases"]["include"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for (idx, inc) in includes.iter().enumerate() {
+        assert_abs_clean(inc, &format!("cases.include[{idx}]"));
+    }
+    assert_eq!(
+        includes
+            .iter()
+            .map(std::path::Path::new)
+            .collect::<Vec<_>>(),
+        vec![
+            proj.join("cases/*.case.toml").as_path(),
+            proj.join("sub/*.case.toml").as_path(),
+            proj.join("missing/dir/*.case.toml").as_path(),
+            tmp_root.join("sibling/*.case.toml").as_path(),
+        ],
+        "{snap_text}"
+    );
+
+    let loaded = spinduck_core::project::ProjectConfig::load(&proj.join(".spinduck")).unwrap();
+    assert!(loaded.case_files().unwrap().is_empty());
+}

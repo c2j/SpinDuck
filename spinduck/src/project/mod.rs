@@ -17,6 +17,7 @@ mod tests;
 
 pub use case::{AssertKind, CaseAssert, CaseConfig, CaseKind, Scenario};
 pub use entry::EntryConfig;
+pub(crate) use manifest::abs_clean_path;
 pub use manifest::{manifest_text, sync_runtime_manifest, ManifestSync, SNAPSHOT_FILE};
 
 use crate::error::EngineError;

@@ -6509,3 +6509,21 @@ fold 与 ast.rs MOD 分支同口径分流：
   红→绿实测：修复前 `(0.4::DP)` → NotFloat）；`guard_pl_mod_reject`
   e2e 矩阵 +7 格（容器参照值逐点对齐）。CLI 端到端复核：paren
   六格 RETURN 3/1/7/1/1/0 与容器一致。
+
+## V62. issue #40：`compile --sync-manifest` 相对路径绝对化（2026-12-31）
+
+- **根因复现**：`project::manifest::manifest_text` / `path_text` 原样写入 `project.root` 及各 `.join(...)` 结果；且 `cli::run::compile_project::locate_project` 透传相对 `--dir`。在 `--dir .` 或 `--dir proj` 下同步生成 `conf/spinduck.runtime.toml` 时，`[runtime].source`、`[paths]` 与 `[cases].include` 均含相对路径（`.`、`./cases/*.case.toml`、`proj/.spinduck`）；再以 `--dir .spinduck` 或在其他 cwd 加载运行态目录时出现嵌套路径 `.spinduck/proj/.spinduck/conf/spinduck.runtime.toml` 与 codeweb 图源码路径错位。
+- **最小修复**：
+  - `spinduck/src/project/manifest.rs`：新增 `pub(crate) fn abs_clean_path`（经 `std::path::absolute` + 词法 `lexical_clean` 消除 `.`/`..` 段，不解符号链接、不要求路径已存在，规避 `canonicalize` 在 macOS 上把 `/var` 展成 `/private/var`），统一用于 `source`、全部 `[paths]`（含 `home`/`stubs`/`rules`）及 `[cases].include`（含不存在路径/glob/相对子路径/`../`）；
+  - `spinduck/src/project/mod.rs`：`pub(crate)` 再导出 `abs_clean_path`；
+  - `spinduck/src/cli/run/compile_project.rs`：`locate_project` 规范化 `opts.dir`，使 `--analyze` 写入 codeweb store 的路径与运行态快照一致。
+  - `docs/architecture.md §12.1`“运行态目录自足——资产路径已绝对化”口径与实现一致，无需改文。
+- **TDD 先红后绿**（`spinduck/tests/cli/compile_manifest.rs`，3 项新增回归）：
+  - `should_absolutize_all_paths_when_syncing_with_dot_dir`：红 `runtime.source 必须是绝对路径：.` → 绿；
+  - `should_reload_and_resync_runtime_dir_from_relative_and_foreign_cwd`：红 `manifest: .spinduck/proj/.spinduck/conf/spinduck.runtime.toml (未改写：本目录即运行态快照)` + `[ENV-0030] codeweb 图与源码不一致: 2 个新增、0 个修改、2 个删除` → 绿；
+  - `should_absolutize_nonexistent_and_glob_and_relative_case_includes`：红 `cases.include[0] 必须是绝对路径：./cases/*.case.toml` → 绿。
+- **本地门禁**：
+  - `cargo fmt --all -- --check` → exit 0；
+  - `cargo clippy --all-features --tests -- -D warnings` → exit 0；
+  - `cargo test --features cli` → exit 0（77 suites，1491 passed / 0 failed / 1 ignored；其中 `lib` 869、`tests/cli.rs` 133、`tests/verify_chain.rs` 9、`tests/set_oriented_config.rs` 9 全绿）；
+  - `cargo audit`：未改 `Cargo.toml`/`Cargo.lock`（`origin/main` 预存 `serde_json 1.0.154` 告警由 PR #71 单独修复）。

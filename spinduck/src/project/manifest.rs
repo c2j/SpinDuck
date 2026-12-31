@@ -55,7 +55,7 @@ pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
     doc.insert("engine".into(), engine.into());
 
     let mut rt = toml::value::Table::new();
-    rt.insert("source".into(), path_text(&project.root).into());
+    rt.insert("source".into(), path_text(&project.root)?.into());
     rt.insert(
         "generated_by".into(),
         format!("spinduck {}", crate::version()).into(),
@@ -67,14 +67,17 @@ pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
     doc.insert("runtime".into(), rt.into());
 
     let mut paths = toml::value::Table::new();
-    paths.insert("ddl".into(), path_text(&project.ddl_dir).into());
-    paths.insert("routines".into(), path_text(&project.routines_dir).into());
-    paths.insert("stubs".into(), toml_list(&project.stubs_dirs));
-    paths.insert("rules".into(), toml_list(&project.rules_files));
-    paths.insert("probes".into(), path_text(&project.probes_dir).into());
-    paths.insert("datasets".into(), path_text(&project.datasets_dir).into());
-    paths.insert("baselines".into(), path_text(&project.baselines_dir).into());
-    paths.insert("home".into(), path_text(&project.home_dir).into());
+    paths.insert("ddl".into(), path_text(&project.ddl_dir)?.into());
+    paths.insert("routines".into(), path_text(&project.routines_dir)?.into());
+    paths.insert("stubs".into(), toml_list(&project.stubs_dirs)?);
+    paths.insert("rules".into(), toml_list(&project.rules_files)?);
+    paths.insert("probes".into(), path_text(&project.probes_dir)?.into());
+    paths.insert("datasets".into(), path_text(&project.datasets_dir)?.into());
+    paths.insert(
+        "baselines".into(),
+        path_text(&project.baselines_dir)?.into(),
+    );
+    paths.insert("home".into(), path_text(&project.home_dir)?.into());
     doc.insert("paths".into(), paths.into());
 
     let mut cases = toml::value::Table::new();
@@ -84,8 +87,8 @@ pub fn manifest_text(project: &ProjectConfig) -> Result<String, EngineError> {
             project
                 .case_includes
                 .iter()
-                .map(|p| toml::Value::String(project.root.join(p).display().to_string()))
-                .collect(),
+                .map(|p| path_text(&project.root.join(p)).map(toml::Value::String))
+                .collect::<Result<Vec<_>, _>>()?,
         ),
     );
     doc.insert("cases".into(), cases.into());
@@ -148,17 +151,59 @@ pub fn sync_runtime_manifest(project: &ProjectConfig) -> Result<ManifestSync, En
     })
 }
 
-fn path_text(p: &std::path::Path) -> String {
-    p.display().to_string()
+fn path_text(p: &std::path::Path) -> Result<String, EngineError> {
+    abs_clean_path(p).map(|abs| abs.display().to_string())
 }
 
-fn toml_list(items: &[std::path::PathBuf]) -> toml::Value {
-    toml::Value::Array(
-        items
-            .iter()
-            .map(|p| toml::Value::String(p.display().to_string()))
-            .collect(),
-    )
+/// 转为词法规范化绝对路径：消除 `.` / `..` 段，不访问文件系统、不解符号链接。
+///
+/// 刻意不用 `canonicalize`：目标路径可能尚不存在（如 `cases/*.case.toml`），
+/// 且 macOS 上会把 `/var` 展成 `/private/var`，破坏既有 `TempDir` 断言。
+pub(crate) fn abs_clean_path(p: &std::path::Path) -> Result<PathBuf, EngineError> {
+    let target = if p.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        p
+    };
+    let abs = std::path::absolute(target)
+        .map_err(|e| EngineError::env(30, format!("解析绝对路径 {}: {e}", p.display())))?;
+    Ok(lexical_clean(&abs))
+}
+fn lexical_clean(path: &std::path::Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            std::path::Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
+}
+
+fn toml_list(items: &[std::path::PathBuf]) -> Result<toml::Value, EngineError> {
+    items
+        .iter()
+        .map(|p| path_text(p).map(toml::Value::String))
+        .collect::<Result<Vec<_>, _>>()
+        .map(toml::Value::Array)
 }
 
 #[cfg(test)]
