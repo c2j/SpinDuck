@@ -31,6 +31,6 @@ Status as of release `v0.4.0` (and the `main` branch after it). Detailed evidenc
 - **Destructive-operation gates are not implemented** (`ALLOW_SCHEMA_DROP` / `ALLOW_SHADOW_CREATE`, see `docs/runbook-real-gaussdb.md`). Treat "read-only against a real instance" as an operator discipline.
 - Materialization and write-back have been validated against the openGauss 5.0.0 container and a loopback fixture. End-to-end reconciliation on a real GaussDB instance and evidence at the tens-of-millions-of-rows scale are **not** closed.
 - Open issues: `#20` (documentation corrections from PR #14 review), `#21` (COPY STREAM boundary items), and `#40` (the runtime snapshot writes relative paths under a relative `--dir`).
-- **Release scope**: `v0.4.0` ships Linux x86_64, Linux aarch64 (glibc ≤ 2.28), and Windows x86_64 only (3 of 6 matrix targets). macOS (two architectures) and Windows 7 have no release job. Release builds use `--features cli,gauss` (since `v0.1.5`).
+- **Release scope**: `v0.4.0` ships Linux x86_64, Linux aarch64 (glibc ≥ 2.28; binary symbol ceiling 2.28), and Windows x86_64 only (3 of 6 matrix targets). macOS (two architectures) and Windows 7 have no release job. Release builds use `--features cli,gauss` (since `v0.1.5`).
 - The Windows x86_64 artifact is not self-contained; the target needs the VC++ 2015–2022 x64 runtime.
 - Current golden baselines come from openGauss 5.0.0. Differences when a GaussDB instance is unavailable are recorded in `docs/validation.md` V10.

@@ -31,6 +31,6 @@ weight: 20
 - **破坏性操作门禁未实现**（`ALLOW_SCHEMA_DROP` / `ALLOW_SHADOW_CREATE`，见 `docs/runbook-real-gaussdb.md`）。对真实例“只读”目前靠操作者自觉。
 - 物化与回写已在 openGauss 5.0.0 容器与回环夹具上验证；**真实 GaussDB 实例上的端到端对账**与千万行量级实证尚未闭环。
 - 未关闭的 issue：`#20`（PR #14 评审的文档纠偏项）、`#21`（COPY STREAM 边界项）、`#40`（相对 `--dir` 下运行态快照写入相对路径）。
-- **发版范围**：`v0.4.0` 仅发布 Linux x86_64、Linux aarch64（glibc ≤ 2.28）与 Windows x86_64（平台矩阵 3/6）；macOS 双架构与 Windows 7 没有发版 job。发版以 `--features cli,gauss` 构建（自 `v0.1.5` 起）。
+- **发版范围**：`v0.4.0` 仅发布 Linux x86_64、Linux aarch64（glibc ≥ 2.28，产物符号上限 2.28）与 Windows x86_64（平台矩阵 3/6）；macOS 双架构与 Windows 7 没有发版 job。发版以 `--features cli,gauss` 构建（自 `v0.1.5` 起）。
 - Windows x86_64 产物不是自包含，目标机需要 VC++ 2015–2022 x64 运行库。
 - 当前黄金基线由 openGauss 5.0.0 产出；GaussDB 实例不可达时的差异记录见 `docs/validation.md` V10。
