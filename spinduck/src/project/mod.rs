@@ -11,6 +11,7 @@ mod case;
 mod entry;
 mod fs;
 mod manifest;
+mod materialize;
 
 #[cfg(test)]
 mod tests;
@@ -19,11 +20,14 @@ pub use case::{AssertKind, CaseAssert, CaseConfig, CaseKind, Scenario};
 pub use entry::EntryConfig;
 pub(crate) use manifest::abs_clean_path;
 pub use manifest::{manifest_text, sync_runtime_manifest, ManifestSync, SNAPSHOT_FILE};
+pub use materialize::MaterializeTableConfig;
 
 use crate::error::EngineError;
+use crate::io::MaterializeMode;
 use crate::ir::loop_parallel::{LoopParallelConfig, LoopParallelMode};
 use crate::ir::set_oriented::SetOrientedMode;
 use crate::project::fs::{cfg_err, list_dir_suffix, read_text, sql_files};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// 项目声明（`spinduck.toml` 中引擎消费的字段；未识别的段落忽略）。
@@ -51,6 +55,8 @@ pub struct ProjectConfig {
     pub case_includes: Vec<String>,
     /// `[[entry]]` 声明：本项目可被调用的存过全名（可多个；链路校验起点）
     pub entries: Vec<EntryConfig>,
+    /// `[[io.materialize]]` 声明：每表显式物化通道（缺省 `copy_stream`；逃生门 `insert_batch`）。
+    pub materialize: Vec<MaterializeTableConfig>,
     /// `[paths].codeweb`（可选）：codeweb 项目根。缺省时向上查找 `codeweb.toml`。
     pub codeweb_dir: Option<PathBuf>,
     /// 从运行态 `conf/spinduck.runtime.toml` 载入。`root` 改回 `[runtime].source`，快照不回写。
@@ -320,6 +326,7 @@ impl ProjectConfig {
 
         let (set_oriented, set_oriented_on_skip) = engine_options(&v)?;
         let loop_parallel = loop_parallel_option(&v)?;
+        let materialize = materialize::parse_io_materialize(&v)?;
         Ok(Self {
             name: name.to_string(),
             kernel: kernel.to_string(),
@@ -336,10 +343,29 @@ impl ProjectConfig {
             home_dir: get_path("home", ".spinduck"),
             case_includes,
             entries,
+            materialize,
             codeweb_dir,
             loaded_as_runtime: false,
             root: root.to_path_buf(),
         })
+    }
+
+    /// 按表名（大小写不敏感）查询显式物化通道；未声明的表默认 `CopyStream`。
+    pub fn materialize_mode(&self, table: &str) -> MaterializeMode {
+        let key = table.to_ascii_lowercase();
+        self.materialize
+            .iter()
+            .find(|m| m.table == key)
+            .map(|m| m.mode)
+            .unwrap_or_default()
+    }
+
+    /// 每表显式物化通道映射（键为归一小写表名），供 CLI / 并行调度消费。
+    pub fn materialize_modes(&self) -> BTreeMap<String, MaterializeMode> {
+        self.materialize
+            .iter()
+            .map(|m| (m.table.clone(), m.mode))
+            .collect()
     }
 
     /// 表/序列 DDL（`sql/ddl/*.sql` 与 `sql/ddl/tables/*.sql`，排序合并）。

@@ -456,3 +456,41 @@ routine = "pkg_a.prc_x"
     let loaded = spinduck_core::project::ProjectConfig::load(&proj.join(".spinduck")).unwrap();
     assert!(loaded.case_files().unwrap().is_empty());
 }
+
+#[test]
+fn should_absolutize_paths_and_preserve_io_materialize_modes_with_dot_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let root = root.as_path();
+    let toml = format!(
+        "{FULL_PROJECT_TOML}\n[[io.materialize]]\ntable = \"MID_SPECIAL\"\nmode = \"insert_batch\"\n\n[[io.materialize]]\ntable = \"mid_fast\"\nmode = \"copy_stream\"\n"
+    );
+    write(root, "spinduck.toml", &toml);
+    write(root, "codeweb.toml", CODEWEB_TOML);
+    write(root, "sql/routines/pkg_a.sql", PACKAGE_X);
+    write(root, "rules/spinduck-rules.toml", "[functions]\n");
+
+    let (code, out, err) = cli_in(
+        root,
+        &["compile", "--dir", ".", "--sync-manifest", "--analyze"],
+    );
+    assert_eq!(err, "", "{err}");
+    assert_eq!(code, EXIT_OK, "{out}");
+
+    let snap_path = root.join(".spinduck/conf/spinduck.runtime.toml");
+    let doc: toml::Value = toml::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
+    let source = doc["runtime"]["source"].as_str().unwrap();
+    assert_abs_clean(source, "runtime.source");
+    assert_eq!(std::path::Path::new(source), root);
+
+    let loaded = spinduck_core::project::ProjectConfig::load(&root.join(".spinduck")).unwrap();
+    assert_eq!(loaded.root, root);
+    assert_eq!(
+        loaded.materialize_mode("mid_special"),
+        spinduck_core::io::MaterializeMode::InsertBatch
+    );
+    assert_eq!(
+        loaded.materialize_mode("mid_fast"),
+        spinduck_core::io::MaterializeMode::CopyStream
+    );
+}

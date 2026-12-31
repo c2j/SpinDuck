@@ -3,17 +3,18 @@
 //! 拆出本文件是为守住 AGENTS §3 的单文件规模上限；调度只有这一份实现，
 //! `materialize_parallel` 只是无回调的包装。
 
-use super::{GaussConn, MaterializeOutcome};
+use super::{GaussConn, MaterializeMode, MaterializeOptions, MaterializeOutcome};
 use crate::error::EngineError;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// 线程聚合的逐表结果：(输入序, 表名, 物化结果/错误)。
 type TableResults = Vec<(usize, String, Result<MaterializeOutcome, EngineError>)>;
 
-/// 并行物化的批次输入（表清单 + 并发度 + 临时目录）。
+/// 并行物化的批次输入（表清单 + 并发度 + 临时目录 + 每表通道覆盖）。
 ///
 /// 独立成结构体是为守住 §3 的「函数参数 ≤5」：调度、连接与回调各自是参数，
-/// 批次本身不该再摊成三个位置参数。
+/// 批次本身不该再摊成多个位置参数。
 pub struct MaterializeBatch<'a> {
     /// 并发度；内部按 `max(1).min(tables.len())` 收敛。
     pub jobs: usize,
@@ -21,6 +22,8 @@ pub struct MaterializeBatch<'a> {
     pub tables: Vec<String>,
     /// 临时 CSV 落盘目录。
     pub workdir: &'a Path,
+    /// 每表显式物化通道（键为小写表名；未列出默认 `CopyStream`）。
+    pub modes: BTreeMap<String, MaterializeMode>,
 }
 
 /// 并行物化的**唯一**调度实现：完成序回调 + 输入序返回。
@@ -33,7 +36,7 @@ pub fn materialize_parallel_with_progress<T, F, P>(
     batch: MaterializeBatch<'_>,
     open_source: F,
     duck_executors: Vec<T>,
-    mut on_done: P,
+    on_done: P,
 ) -> Vec<(String, Result<MaterializeOutcome, EngineError>)>
 where
     T: crate::exec::SqlExecutor + Send + 'static,
@@ -44,7 +47,47 @@ where
         jobs,
         tables,
         workdir,
+        modes,
     } = batch;
+    run_parallel_tasks(
+        jobs,
+        tables,
+        duck_executors,
+        |table, duck| {
+            let mode = modes
+                .get(&table.to_ascii_lowercase())
+                .copied()
+                .unwrap_or_default();
+            open_source().and_then(|mut og| {
+                og.materialize_with_options(
+                    duck,
+                    table,
+                    MaterializeOptions {
+                        where_clause: None,
+                        workdir,
+                        mode,
+                    },
+                )
+            })
+        },
+        on_done,
+    )
+}
+
+/// 唯一线程池调度内核（`materialize_parallel_with_progress` 与无容器单测共用）：
+/// 每表取独占的本地执行器调用 `worker`，单表失败仅记入该表 `Err`、绝不中断其余表。
+pub(super) fn run_parallel_tasks<T, W, P>(
+    jobs: usize,
+    tables: Vec<String>,
+    duck_executors: Vec<T>,
+    worker: W,
+    mut on_done: P,
+) -> Vec<(String, Result<MaterializeOutcome, EngineError>)>
+where
+    T: crate::exec::SqlExecutor + Send + 'static,
+    W: Fn(&str, &T) -> Result<MaterializeOutcome, EngineError> + Sync,
+    P: FnMut(usize, usize, &(String, Result<MaterializeOutcome, EngineError>)),
+{
     // 前置条件硬断言（#21-4）：release 下也生效。长度不一致时线程池按索引取
     // 执行器会越界 panic，且 panic 经 thread::scope 抛出主线程，与「单表失败不
     // 中断其余表」相反——公共 API 的契约不能只靠调用方自觉。
@@ -65,9 +108,7 @@ where
         std::sync::mpsc::channel::<(usize, String, Result<MaterializeOutcome, EngineError>)>();
     let mut collected: TableResults = Vec::with_capacity(total);
     std::thread::scope(|s| {
-        // 以共享引用捕获连接工厂：`&F` 在 `F: Sync` 下可跨线程，公共 API 的
-        // 约束不因调度搬进线程作用域而被迫扩成 `F: Send`。
-        let open_source = &open_source;
+        let worker = &worker;
         for _ in 0..jobs {
             let tx = tx.clone();
             let next = &next;
@@ -81,10 +122,7 @@ where
                 let Some(duck) = pool.lock().unwrap_or_else(|e| e.into_inner())[i].take() else {
                     break;
                 };
-                let res = open_source()
-                    .and_then(|mut og| og.materialize(&duck, &tables[i], None, workdir));
-                // 接收端在本作用域内始终存活；send 失败只可能发生在接收端已丢弃后，
-                // 该形态由 scope 的 panic 传播暴露，调用方另有计数兜底，不静默成功。
+                let res = worker(&tables[i], &duck);
                 let _ = tx.send((i, tables[i].clone(), res));
             });
         }
@@ -117,6 +155,7 @@ where
             jobs,
             tables,
             workdir,
+            modes: BTreeMap::new(),
         },
         open_source,
         duck_executors,

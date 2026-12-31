@@ -1,9 +1,9 @@
 # 物化 COPY STREAM 快路径设计（V27 提案）
 
-> 状态：**PR-A（单流 COPY STREAM）与 PR-A2（多表并行）已落地**（validation
-> V27）；**未开始**：PR-B 并行分片（§3.5）、显式逃生门 `mode = "insert_batch"`
-> （§3.3，仅自动回落已实现）、指纹跳过（§3.7）、TraceSink 分时事件（§3.4，
-> 降级可观测暂以 `MaterializeOutcome.degraded` + CLI stderr WARN 承载）。
+> 状态：**PR-A（单流 COPY STREAM）、PR-A2（多表并行）与显式逃生门
+> `mode = "insert_batch"`（§3.3）已落地**（validation V27 / V27.1 / V27.2）；
+> **未开始**：PR-B 并行分片（§3.5）、指纹跳过（§3.7）、TraceSink 分时事件
+> （§3.4，降级可观测暂以 `MaterializeOutcome.degraded` + CLI stderr WARN 承载）。
 > 本文档记录可行性验证结论与实现方案；实证数字落地后按仓库纪律更新
 > `docs/validation.md`（V27 节），机制描述在实现合入时同步
 > `docs/architecture.md` §13.1——三者不互相越界。
@@ -65,7 +65,8 @@ COPY (SELECT * FROM <t> [WHERE <w>])
         ▼
 DuckDB: COPY <t> FROM '<csv>'
   (FORMAT CSV, HEADER true, DELIMITER ',',
-   QUOTE '"', ESCAPE '"', NULLSTR '\N')
+   QUOTE '"', ESCAPE '"', NULLSTR '\N',
+   ALLOW_QUOTED_NULLS false)
 ```
 
 - **读取端**：`GaussConn::copy_to_csv(table, where, csv_path) -> Result<u64>`，
@@ -90,13 +91,24 @@ PG CSV 写出：空串 → `""`（带引号空字段）、NULL → 空字段；D
 > A 模式无空串可保，D14 只对 PG 类源端构成约束。回归测试按 A 模式口径锁定
 > "传输层不产生额外塌缩"（与 INSERT 路径同形）。
 
-### 3.3 模式选择（评审决定，2026-11-11）
+### 3.3 模式选择（评审决定，2026-11-11；**已落地**，见 validation V27.2）
 
 - **默认 = COPY STREAM**；**每表可显式指定**走现有 500 行批量 INSERT 路径——载体用
-  §13.1 既有的项目声明（`spinduck.toml` 物化清单），形如 `mode = "insert_batch"`；
+  §13.1 既有的项目声明（`spinduck.toml` `[[io.materialize]]`），形如：
+
+  ```toml
+  [[io.materialize]]
+  table = "mid_special"
+  mode = "insert_batch"   # 缺省 "copy_stream"；未知值/空表名/重复表名解析期报 ENV-0030
+  ```
+
   显式指定是对"特殊表"的逃生门（如源端禁 COPY 权限、表上有触发器语义、列形态
-  走文本更稳），不是快路径的降级开关。**落地状态：未实现**——当前只有运行期
-  自动回落（§3.4）；本条保留为设计目标，落在后续 PR；
+  走文本更稳），不是快路径的降级开关。**落地状态：已落地**——配置同时随
+  `compile --sync-manifest` 落入运行态快照 `conf/spinduck.runtime.toml` 往返保真；
+  `materialize` CLI（单表与多表并行）与 `batch` 均按 `--db` 所在目录向上发现项目声明
+  （未命中则退回 CWD），命中 `mode = "insert_batch"` 时通过
+  `GaussConn::materialize_with_options` 直接跳过 COPY STREAM 快路径、直走批量
+  INSERT，且 `degraded = None`（不计为降级、不写 stderr WARN）；
 - 快路径**运行期失败仍自动回落 INSERT**（3.5 阶梯），与显式指定互不干扰：
   显式指定 = 不尝试快路径；默认 = 先快路径后自动回落；
 - CLI 面不加开关（默认快路径 + 自动降级），fastaas 的 `copy-stream-enabled` 配置位
@@ -206,10 +218,11 @@ issue #85 形态）。三条纪律原样继承：**保守失败**（探针失败
 7. **并发行为**（容器探针）：jobs=2 物化 3 张夹具表，断言全部成功、输出行数
    与单表一致；`--jobs 0` / 负数 → 用法错；
 8. **失败隔离**：夹具中一张本地不存在的表（`ensure_local_table` 一线红），
-   断言其余表仍物化成功、该表报 FAIL、整体退出码 1。**口径修正（#20-1）**：
-   现有用例证明的是「本地缺表隔离」；**源端故障**（连接断开/copy_out 被拒）下的
-   隔离样本待补（夹具表存在但 `--where` 引用不存在的列，使失败点落在 prepare/
-   copy_out 上）；
+   断言其余表仍物化成功、该表报 FAIL、整体退出码 1。**口径修正（#20-1）与补齐
+   （V27.2）**：原用例证明「本地缺表隔离」；源端故障隔离已由容器 e2e
+   `should_isolate_source_side_failure_in_parallel_materialize`（本地表全量预建、
+   源端缺表使失败点落在源端拉取 `[ENV-0020]`）与无容器单测
+   `should_isolate_source_failure_from_peer_tables_in_parallel_scheduler` 补齐；
 9. **并发写同一 DuckDB 文件**：多线程各持独立连接句柄写不同表，行数核对
    （MVCC 并发写的回归守护）。
 
@@ -228,9 +241,14 @@ issue #85 形态）。三条纪律原样继承：**保守失败**（探针失败
 - **哨兵边界（评审非阻断项）**：行数交叉核对只保**行数**，不保单元格完整性——
   源端中途断开且末条记录不完整时，字节计数与 `COPY FROM` 都会把它算作一条，
   哨兵会放行一个被截断的值（与本改动前同口径，非回归）。
-- **值恰为字面 `\N` 的往返未测（#21-2）**：openGauss 侧写出 `"\N"`（带引号），
-  DuckDB CSV reader 的 nullstr 比对与去引号次序决定其塌缩为 NULL 与否；未验证前
-  **不承诺**该值往返保真（待夹具补 `chr(92)||'N'` 行后定论）。
+- **值恰为字面 `\N` 的往返已实测并修复（#21-2，V27.2）**：DuckDB 1.5.5 原生实测
+  确认默认 `COPY ... FROM (..., NULLSTR '\N')` 会先去引号再比对 `NULLSTR`，导致
+  openGauss `COPY TO STDOUT` 加引号写出的 `"\N"` 塌缩为 `NULL`。DuckDB 1.5.5 的
+  `ALLOW_QUOTED_NULLS false` 选项与 PG/openGauss CSV 写出规则严格对偶（真实 `NULL`
+  永不加引号写为 `\N`，字面 `\N` 恒加引号写为 `"\N"`），开启后真实 `NULL`、字面
+  `\N`、空串 `""`、`DECIMAL`/`DATE` 列的 `NULL` 与含特殊字符单元格全部无损往返且
+  无副作用（`io::tests::should_preserve_literal_backslash_n_and_real_null_in_copystream_load_sql`
+  + `tests/gauss_e2e.rs::should_preserve_literal_backslash_n_cell_via_copystream`）。
 
 ## 6. 评审决议（2026-11-11）
 

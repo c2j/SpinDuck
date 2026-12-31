@@ -12,7 +12,7 @@
 use spinduck_core::engine::Engine;
 use spinduck_core::error::EngineError;
 use spinduck_core::exec::{BindMap, Row, RowStream, SqlExecutor};
-use spinduck_core::io::{GaussConn, MaterializeMode};
+use spinduck_core::io::{GaussConn, MaterializeMode, MaterializeOptions};
 use spinduck_core::rules::RuleRegistry;
 use spinduck_core::sql::exec_native::DuckExecutor;
 use spinduck_core::value::SpinValue;
@@ -470,4 +470,170 @@ fn should_materialize_multiple_tables_in_parallel_with_failure_isolation() {
     assert_eq!(ok_b.rows, 3);
     let err_c = outcomes[2].1.as_ref().unwrap_err().to_string();
     assert!(err_c.starts_with("[ENV-0015]"), "{err_c}");
+}
+
+fn require_og() -> GaussConn {
+    og().unwrap_or_else(|| {
+        panic!(
+            "E2E 用例需要 A 模式容器（golden/gaussdb-docker）：\n\
+             docker compose -f golden/gaussdb-docker/docker-compose.yml up -d\n\
+             SPINDUCK_OG_HOST=127.0.0.1 SPINDUCK_OG_PORT=5433 SPINDUCK_OG_PASSWORD=… cargo test --features gauss"
+        )
+    })
+}
+
+fn og_connect_from_env() -> Result<GaussConn, EngineError> {
+    let host = std::env::var("SPINDUCK_OG_HOST").unwrap();
+    let port: u16 = std::env::var("SPINDUCK_OG_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(5432);
+    let user = std::env::var("SPINDUCK_OG_USER").unwrap_or_else(|_| "gaussdb".into());
+    let password = std::env::var("SPINDUCK_OG_PASSWORD").unwrap();
+    let dbname = std::env::var("SPINDUCK_OG_DB").unwrap_or_else(|_| "postgres".into());
+    GaussConn::connect_parts(&host, port, &user, &password, &dbname)
+        .map_err(|e| EngineError::env(20, format!("connect: {e}")))
+}
+
+/// Issue #20 逃生门 E2E：显式指定 `MaterializeMode::InsertBatch` 时直接跳过
+/// COPY STREAM 快路径（即便 workdir 不可写也不触发快路径错误、不记为降级）。
+#[test]
+fn should_use_insert_batch_directly_without_degrading_when_explicitly_configured() {
+    let mut og = require_og();
+    let _ = og.exec("DROP TABLE IF EXISTS sd_escape_insert");
+    og.exec("CREATE TABLE sd_escape_insert(a VARCHAR(20), n INT)")
+        .unwrap();
+    og.exec("INSERT INTO sd_escape_insert VALUES ('x', 1), ('y', 2)")
+        .unwrap();
+
+    let ex = DuckExecutor::open_in_memory().unwrap();
+    ex.execute(
+        "CREATE TABLE sd_escape_insert(a VARCHAR, n INT)",
+        &BindMap::new(),
+    )
+    .unwrap();
+    // 若代码尝试走 COPY STREAM，创建该目录会失败并产生 degraded=Some(...)
+    let blocker = tempfile::tempdir().unwrap();
+    let workdir = blocker.path().join("not-a-dir");
+    std::fs::write(&workdir, b"file").unwrap();
+
+    let out = og
+        .materialize_with_options(
+            &ex,
+            "sd_escape_insert",
+            MaterializeOptions {
+                where_clause: None,
+                workdir: &workdir,
+                mode: MaterializeMode::InsertBatch,
+            },
+        )
+        .expect("显式 insert_batch 逃生门应成功");
+    assert_eq!(out.mode, MaterializeMode::InsertBatch);
+    assert!(out.degraded.is_none(), "显式配置不得记为降级：{out:?}");
+    assert_eq!(out.rows, 2);
+    let mut s = ex
+        .query("SELECT count(*) FROM sd_escape_insert", &BindMap::new())
+        .unwrap();
+    assert_eq!(s.fetch_many(1)[0][0], SpinValue::Int(2));
+}
+
+/// Issue #20 源端故障隔离 E2E：本地 DuckDB 预先建好全部目标表（通过
+/// `ensure_local_table`），而 `sd_src_iso_missing` 在源端不存在，使失败点
+/// 真实落在源端 `prepare`/`copy_out`（`[ENV-0020]`），且其余并行表无损完成。
+#[test]
+fn should_isolate_source_side_failure_in_parallel_materialize() {
+    let mut og = require_og();
+    for (t, rows) in [
+        ("sd_src_iso_a", "('x',1),('y',2)"),
+        ("sd_src_iso_b", "('p',10),('q',20),('r',30)"),
+    ] {
+        og.exec(&format!("DROP TABLE IF EXISTS {t}")).unwrap();
+        og.exec(&format!("CREATE TABLE {t}(a VARCHAR(20), n INT)"))
+            .unwrap();
+        og.exec(&format!("INSERT INTO {t} VALUES {rows}")).unwrap();
+    }
+    og.exec("DROP TABLE IF EXISTS sd_src_iso_missing").unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_file = dir.path().join("src_iso.duckdb");
+    let ex = DuckExecutor::open(db_file.to_str().unwrap()).expect("落盘库");
+    let names = ["sd_src_iso_a", "sd_src_iso_missing", "sd_src_iso_b"];
+    for t in names {
+        let ddl = format!("CREATE TABLE {t}(a VARCHAR, n INT)");
+        ex.execute(&ddl, &BindMap::new()).unwrap();
+    }
+    let executors: Vec<_> = (0..3)
+        .map(|_| DuckExecutor::from_connection(ex.connection().try_clone().unwrap()))
+        .collect();
+    let tables = names.iter().map(|s| (*s).to_string()).collect();
+    let outcomes = spinduck_core::io::materialize_parallel(
+        2,
+        tables,
+        db_file.parent().unwrap(),
+        og_connect_from_env,
+        executors,
+    );
+
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0].1.as_ref().expect("a 应成功").rows, 2);
+    let err_m = outcomes[1].1.as_ref().unwrap_err().to_string();
+    assert!(err_m.starts_with("[ENV-0020]"), "须为源端失败：{err_m}");
+    assert!(err_m.contains("gaussdb:"), "错误须源自源端：{err_m}");
+    assert_eq!(outcomes[2].1.as_ref().expect("b 应成功").rows, 3);
+    for (t, want) in [
+        ("sd_src_iso_a", 2_i64),
+        ("sd_src_iso_missing", 0),
+        ("sd_src_iso_b", 3),
+    ] {
+        let mut s = ex
+            .query(&format!("SELECT count(*) FROM {t}"), &BindMap::new())
+            .unwrap();
+        assert_eq!(s.fetch_many(1)[0][0], SpinValue::Int(want), "表 {t} 行数");
+    }
+}
+
+/// Issue #21-2 字面 `\N` 往返 E2E：验证 openGauss `COPY TO STDOUT NULL '\N'`
+/// 输出 `"\N"` 与 DuckDB 1.5.5 `ALLOW_QUOTED_NULLS false` 配合后，真实 NULL
+/// 与字面两字符 `\N` 均无损往返。
+#[test]
+fn should_preserve_literal_backslash_n_cell_via_copystream() {
+    let mut og = require_og();
+    let _ = og.exec("DROP TABLE IF EXISTS sd_literal_nullstr");
+    og.exec("CREATE TABLE sd_literal_nullstr(id INT, v VARCHAR(50))")
+        .unwrap();
+    og.exec(
+        "INSERT INTO sd_literal_nullstr VALUES \
+         (1, NULL), (2, chr(92) || 'N'), (3, 'a' || chr(92) || 'Nb')",
+    )
+    .unwrap();
+
+    let ex = DuckExecutor::open_in_memory().unwrap();
+    ex.execute(
+        "CREATE TABLE sd_literal_nullstr(id INT, v VARCHAR)",
+        &BindMap::new(),
+    )
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = og
+        .materialize(&ex, "sd_literal_nullstr", None, tmp.path())
+        .expect("快路径物化应成功");
+    assert_eq!(out.mode, MaterializeMode::CopyStream);
+    assert!(out.degraded.is_none());
+    assert_eq!(out.rows, 3);
+
+    let rows = ex
+        .query(
+            "SELECT id, v FROM sd_literal_nullstr ORDER BY id",
+            &BindMap::new(),
+        )
+        .unwrap()
+        .fetch_many(10);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0][1], SpinValue::Null, "真实 NULL 必须保真");
+    assert_eq!(
+        rows[1][1],
+        SpinValue::Str("\\N".into()),
+        "字面两字符 \\N 必须原样保留，不得塌缩为 NULL"
+    );
+    assert_eq!(rows[2][1], SpinValue::Str("a\\Nb".into()));
 }

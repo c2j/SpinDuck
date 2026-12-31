@@ -160,6 +160,26 @@ fn should_exit_1_with_env_0014_when_materialize_has_no_instance_env() {
 
 #[cfg(feature = "gauss")]
 #[test]
+fn should_exit_1_with_env_0030_when_project_has_invalid_materialize_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("spinduck.toml"),
+        "[project]\nname = \"p\"\n\n[[io.materialize]]\ntable = \"t1\"\nmode = \"bogus\"\n",
+    )
+    .unwrap();
+    let db = contract_db(tmp.path());
+    let (code, out, _) = run(&materialize_argv(&db));
+    assert_eq!(code, EXIT_FAIL, "{out}");
+    assert!(out.starts_with("[ENV-0030]"), "{out}");
+    assert!(out.contains("bogus"), "{out}");
+    assert!(
+        !tmp.path().join("contract.duck").exists(),
+        "非法 mode 判红时不该打开本地库"
+    );
+}
+
+#[cfg(feature = "gauss")]
+#[test]
 fn should_exit_1_with_env_0014_when_sync_has_no_instance_env() {
     let tmp = tempfile::tempdir().unwrap();
     let db = contract_db(tmp.path());

@@ -4123,6 +4123,41 @@ exit 2、真实参 `100` → RETURN 0.08 exit 0；规则项目 `compile` 绿且 
     锁定全覆盖 → EXIT_OK。物化名按 ENV-0015 同口径（ASCII 小写原名）比对，
     DDL 侧取 DuckDB `table_name` 尾段；守卫不得比 ENV-0015 宽松，否则缺表会推迟
     到 materialize 层才红。单元测试见 `plan::deploy::tests`。
+- **V27.2（Issues #20 & #21 剩余项闭环：显式逃生门 + 源端故障隔离 + 字面 `\N` 往返）**：
+  - **#20-A 显式逃生门 `mode = "insert_batch"`**：`spinduck.toml` 新增
+    `[[io.materialize]]`（同时兼容 `[io].materialize` 短写字符串/内联表），每表
+    默认 `copy_stream`、可显式指定 `mode = "insert_batch"`；未知 `mode`/非字符串/
+    空表名/大小写等价重复表名均在解析期报 `ENV-0030`（fail-loud）。`manifest.rs`
+    同步将该段写入运行态快照 `conf/spinduck.runtime.toml` 实现往返保真；`materialize`
+    CLI（单表/多表并行）与 `batch` 均先按 `--db` 所在目录向上发现项目声明（未命中
+    退回 CWD），并在开库前校验配置与 GaussDB env。执行层新增
+    `GaussConn::materialize_with_options` 与 `dispatch_materialize` 接缝：显式
+    `InsertBatch` 直接跳过 COPY STREAM、直走批量 INSERT，返回 `degraded = None`
+    （不计为降级、不打 stderr WARN），且 INSERT 失败原样上抛不套用降级文案。
+    回归：`project::materialize::tests`（5 例）、`project::manifest::tests::should_preserve_io_materialize_modes_in_runtime_manifest`、
+    `io::gauss::materialize::tests::should_skip_copystream_and_not_mark_degraded_when_mode_is_insert_batch`、
+    `should_propagate_insert_error_directly_without_fallback_wrapper_when_mode_is_insert_batch`、
+    `cli::run::io::tests::should_discover_per_table_materialize_modes_from_project_and_runtime_manifest`、
+    `should_fail_loud_when_discovered_project_has_invalid_materialize_mode`、
+    `tests/cli/gauss_boundary.rs::should_exit_1_with_env_0030_when_project_has_invalid_materialize_mode`、
+    容器 e2e `tests/gauss_e2e.rs::should_use_insert_batch_directly_without_degrading_when_explicitly_configured`。
+  - **#20-B 源端故障隔离样本**：新增容器 e2e
+    `tests/gauss_e2e.rs::should_isolate_source_side_failure_in_parallel_materialize`
+    （本地 DuckDB 预先建好 `sd_src_iso_a` / `sd_src_iso_missing` / `sd_src_iso_b`
+    全部三表以通过 `ensure_local_table`，源端删除 `sd_src_iso_missing` 使失败点落在
+    源端拉取 `[ENV-0020]` `gaussdb:` 而非 `[ENV-0015]`，断言两张并行健康表精确入库
+    2/3 行且失败表保持 0 行无串扰）+ 无容器并行调度单测
+    `io::gauss::materialize::tests::should_isolate_source_failure_from_peer_tables_in_parallel_scheduler`。
+  - **#21-2 字面 `\N` 单元格往返实测与修复**：在无容器原生 DuckDB 1.5.5 实测确认，
+    未加选项时 `COPY ... FROM (..., NULLSTR '\N')` 会把 PG/openGauss CSV 写出的双引号
+    `"\N"` 塌缩为 `NULL`（`default=[[Int(1), Null], [Int(2), Null], [Int(3), Str("")], [Int(4), Str("plain")]]`）。
+    实测 DuckDB 1.5.5 `ALLOW_QUOTED_NULLS false` 选项无副作用且与 PG/openGauss CSV
+    写出严格对偶（真实 `NULL` 未加引号 `\N` → `Null`，双引号 `"\N"` → `Str("\\N")`，
+    空串 `""` → `Str("")`，`DECIMAL`/`DATE` 的 `NULL` 及含逗号/引号/换行字符串均原样
+    保真），已统一合入 `io::copystream_load_sql`。守护：原生单测
+    `io::tests::should_preserve_literal_backslash_n_and_real_null_in_copystream_load_sql`
+    + 容器 e2e `tests/gauss_e2e.rs::should_preserve_literal_backslash_n_cell_via_copystream`
+    （本机无预装 openGauss 5.0.0 镜像，容器 e2e 随 CI `golden` job 自动实跑）。
 
 
 ## V39. `--trace` 审计日志落地：sqlid 指纹 + sidecar 反查 + `explain --trace` 关联视图（2026-11-11）
