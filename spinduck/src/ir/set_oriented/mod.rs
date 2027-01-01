@@ -28,7 +28,7 @@ mod shape;
 mod vguard;
 mod viewdep;
 
-pub(crate) use entry::{entry_ok, exc_rows, ConversionPlan, Discriminator, FnPrelude};
+pub(crate) use entry::{entry_ok, exc_rows, ConversionPlan, Discriminator, FnPrelude, MissOut};
 pub(crate) use hybrid::HybridSpec;
 
 use super::{AssignTarget, BinOp, BindSrc, CursorSource, IrExpr, IrProg, IrStmt, VarName};
@@ -41,6 +41,12 @@ use analyze::{analyze_region, analyze_then_arm};
 /// 字面量，引擎在入口期替换为唯一临时表名（`__sd_hcur_<seq>`）后
 /// 执行——`__sd_rn` 只在物化时赋一次，异常守卫/段批写共用同一编号。
 pub(crate) const SD_HCUR_TABLE: &str = "__SD_HCUR__";
+
+/// miss_out 混合出口模板的段谓词占位符：引擎按扫描区间替换为
+/// ` AND _cur.__sd_rn >= lo AND _cur.__sd_rn < hi`（段批写）或空串
+/// （空异常集全行批写，直接省略边界谓词——`__sd_rn` 为有符号 BIGINT，
+/// 不用上界字面量避免溢出）。
+pub(crate) const SD_RANGE_PLACEHOLDER: &str = "__SD_RANGE__";
 
 mod status;
 pub(crate) use status::PlanRejection;

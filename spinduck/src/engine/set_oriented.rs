@@ -1,6 +1,7 @@
 //! 调用事务内的集合化选择：前缀先执行 → 入口守卫 → 批写或原样续跑
 //! （设计 §4.5-2 五步运行状态机；关闭时保持原始执行路径）。
 
+use super::hybrid_sync::MissOutScan;
 use super::Engine;
 use crate::catalog::CompiledRoutine;
 use crate::error::EngineError;
@@ -372,17 +373,21 @@ impl Engine {
                 }
                 let exec_plan = hcur.as_ref().map_or(arm_plan, |(_, hp)| hp);
                 let rows = self.exec_region_sql(exec_plan, frame, sink)?;
-                // miss 仿真标量出口：NO_DATA_FOUND 处理器赋值回填——
-                // 存在 miss 行时取回逐行（均匀性已由入口守卫证明）
-                // 处理器赋值结果写回帧；无 miss 行保持批写前值。
-                for mo in &exec_plan.miss_outs {
-                    let bm = crate::runtime::interp::resolve_binds(&mo.binds, frame)?;
-                    let mut stream = self.ex.query(&mo.sql, &bm)?;
-                    if let Some(row) = stream.fetch_many(1).into_iter().next() {
-                        for (var, val) in mo.targets.iter().zip(row) {
-                            frame.set(var, val);
-                        }
-                    }
+                // miss 仿真标量出口：NO_DATA_FOUND 处理器赋值回填——存在
+                // miss 行时取回逐行（均匀性已由入口守卫证明）处理器赋值结果
+                // 写回帧；无 miss 行保持批写前值。同目标变量的多个出口按
+                // `(rn, pc)` 最大者胜出（游标保序，CE1）。`sd_cur` 已物化
+                // （空异常集全行批写）时复用 `__sd_hcur_N` 做无界出口查询，
+                // 不重扫游标源表；纯非 hybrid 计划（`batch_commit` 关闭混合
+                // 资格）走精确游标行集外包 `__sd_rn` 的 `sql`——无 ORDER BY
+                // 游标的语义边界见 docs/validation.md V64。
+                let scan = if hcur.is_some() {
+                    MissOutScan::FullHcur
+                } else {
+                    MissOutScan::Full
+                };
+                for (var, val) in self.miss_out_winners(exec_plan, frame, scan)? {
+                    frame.set(&var, val);
                 }
                 self.commit_region_tail(exec_plan, rows, sink)?;
                 if let Some((name, _)) = &hcur {
@@ -877,7 +882,10 @@ impl Engine {
                 .execute("BEGIN TRANSACTION", &crate::exec::BindMap::new())?;
             return Ok(None);
         }
-        Ok(Some((name.clone(), substitute_hcur(plan, &name))))
+        Ok(Some((
+            name.clone(),
+            super::hybrid_sync::substitute_hcur(plan, &name),
+        )))
     }
 
     /// 游标快照重绑定到 `sd_cur` 物化表序（P0-3b）：`ORDER BY
@@ -1253,26 +1261,6 @@ fn next_hcur_seq() -> u64 {
 
 /// `__SD_HCUR__` 占位符 → 实际临时表名：批写/段模板/异常守卫 SQL
 /// 全部替换（`route_alt` 仅入口期消费，此后不再执行，不替换）。
-fn substitute_hcur(plan: &ConversionPlan, name: &str) -> ConversionPlan {
-    let mut p = plan.clone();
-    p.sql = p.sql.replace(crate::ir::set_oriented::SD_HCUR_TABLE, name);
-    if let Some(seg) = &mut p.seg_sql {
-        *seg = seg.replace(crate::ir::set_oriented::SD_HCUR_TABLE, name);
-    }
-    for (sql, _) in &mut p.exc_guards {
-        *sql = sql.replace(crate::ir::set_oriented::SD_HCUR_TABLE, name);
-    }
-    for s in &mut p.hybrid_frame_syncs {
-        s.sql = s.sql.replace(crate::ir::set_oriented::SD_HCUR_TABLE, name);
-    }
-    for mo in &mut p.miss_outs {
-        if let Some(seg) = &mut mo.seg_sql {
-            *seg = seg.replace(crate::ir::set_oriented::SD_HCUR_TABLE, name);
-        }
-    }
-    p
-}
-
 fn shared_rows_slice(
     shared: &Option<std::sync::Arc<Vec<crate::exec::Row>>>,
 ) -> Option<&[crate::exec::Row]> {

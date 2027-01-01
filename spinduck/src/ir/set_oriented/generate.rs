@@ -345,12 +345,8 @@ fn finish(
     } else {
         Vec::new()
     };
-    // miss 仿真标量出口：按查找程序序应用（后写覆盖先写）。
-    let mut miss_outs: Vec<lookup::MissOut> = projections
-        .iter()
-        .filter_map(|l| l.render.miss_out.clone())
-        .collect();
-    miss_outs.sort_by_key(|m| m.pc);
+    // miss 仿真标量出口由下方 hybrid_sync::prepare 按查找程序序拼装
+    // （同目标多出口按 (rn, pc) 裁决，见 engine::miss_out_winners）。
     // D7 双臂（§12.3）：ELSE 臂不再需要「THEN 不可达」守卫——改由
     // 运行期判别式取值选臂；`discriminator.sql` 与 route 守卫共用
     // 同一份查找渲染证据。臂计划本体由 plan_from 另行 generate 后填入。
@@ -424,8 +420,16 @@ fn finish(
     let mut top1_guards = fill_binds(top1_guards);
     let mut exc_guards = fill_binds(exc_guards);
     let mut expr_guards = entry::bind_guards(generated.expr_guards, &binds)?;
-    let mut hybrid_frame_syncs =
-        super::hybrid_sync::prepare(hybrid_on, &projections, &mut miss_outs, &binds);
+    // miss_out 非混合出口的 `_cur` 行源取精确游标行集（含 WHERE，与批写
+    // CTE / 混合物化同一口径）——产值型查询不得扫省略 WHERE 的保守超集。
+    let (mut miss_outs, mut hybrid_frame_syncs) = super::hybrid_sync::prepare(
+        hybrid_on,
+        &projections,
+        &super::hybrid_sync::MissOutCtx {
+            cursor_rows: &copy::cursor_rows(&inputs.select, &inputs.source),
+            plan_binds: &binds,
+        },
+    );
     // fn_site 物化前导：游标 WHERE site 的 distinct_sql 为编译期原文
     // （含源表与过滤），INSERT 位 site 为 copy_sql 生成的
     // distinct-over-sd_cur 查询（needs_sd_cur，依赖游标表先行物化）。
@@ -526,15 +530,7 @@ fn finish(
         seg_sql,
         route_guards,
         expr_guards,
-        miss_outs: miss_outs
-            .into_iter()
-            .map(|m| entry::MissOut {
-                targets: m.targets,
-                sql: m.sql,
-                seg_sql: m.seg_sql,
-                binds: m.binds,
-            })
-            .collect(),
+        miss_outs,
         hybrid_frame_syncs,
         discriminator,
     };

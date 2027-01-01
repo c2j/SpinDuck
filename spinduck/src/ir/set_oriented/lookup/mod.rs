@@ -179,16 +179,20 @@ pub(super) struct MissAssign {
     pub binds: Vec<(String, BindSrc)>,
 }
 
-/// 批写后标量出口（miss 仿真处理器赋值回填）：存在 miss 行时取回
-/// 处理器赋值结果写回帧；无 miss 行时变量保持批写前值。
+/// 批写后标量出口的构造素材（miss 仿真处理器赋值回填，vguard 产出）：
+/// `hybrid_sync::prepare` 据此按前序跳行门控**结构化拼装**非混合 `sql`
+/// 与混合 `seg_sql`（见 `entry::MissOut`），不对 SQL 文本做替换。
 #[derive(Clone)]
 pub(super) struct MissOut {
-    /// 查找 pc：多个出口按程序序应用（后写覆盖先写）。
+    /// 查找 pc：同目标多出口裁决键 `(rn, pc)` 的第二分量。
     pub pc: usize,
     pub targets: Vec<VarName>,
-    pub sql: String,
-    /// 混合批写段级查询模板（读 `__SD_HCUR__` 并受 `[__SD_LO__, __SD_HI__)` 约束）。
-    pub seg_sql: Option<String>,
+    /// 处理器赋值表达式列表（逗号分隔；记录字段已替换为 `_cur."列"`）。
+    pub exprs: String,
+    /// `_cur` 行源之后的尾段：` LEFT JOIN (维度分组计数子查询) _b ON 关联键`。
+    pub join: String,
+    /// 基础绑定（查找过滤绑定 + 处理器赋值绑定）；拼装时按 `sql`/`seg_sql`
+    /// 各自实际引用的占位符拆分为 `binds`/`seg_binds`。
     pub binds: Vec<(String, BindSrc)>,
 }
 

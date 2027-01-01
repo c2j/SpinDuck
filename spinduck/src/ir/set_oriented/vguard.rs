@@ -233,11 +233,15 @@ pub(super) fn render(
     })
 }
 
-/// miss 仿真守卫组 + 标量出口（期望求值均 = 0 / 有 miss 行才取回）：
+/// miss 仿真守卫组 + 标量出口素材（期望求值均 = 0 / 有 miss 行才取回）：
 ///   - dup：维度组 >1 行（too_many_rows）整段退回；
 ///   - mixed：命中与落空并存（carryover 次序无法用初值刻画）退回；
 ///   - uniform：no_data_found 赋值逐行结果非均匀（"最后失败行胜出"
 ///     语义无法用任意行代表）退回。
+///
+/// 入口拒绝型守卫（dup/mixed/uniform）扫描省略 WHERE 的保守超集
+/// `cur_scan`；产值型 miss_out 的行源由 `hybrid_sync::prepare` 以精确
+/// 游标行集另行拼装（不在本函数内嵌 cur_scan）。
 fn miss_guards(
     lq: &LookupQuery,
     table: &Table,
@@ -251,7 +255,8 @@ fn miss_guards(
     Option<MissOut>,
     Option<super::entry::BoundGuard>,
 ) {
-    let scan = guard_scan(lq, table, cur_scan, dims, filter);
+    let join = guard_join(lq, table, dims, filter);
+    let scan = guard_scan(cur_scan, &join);
     let dup = format!("SELECT COUNT(*) {scan} WHERE COALESCE(_b.__cnt, 0) > 1");
     // 混合调度行号版守卫（so-exception-row-hybrid §3）：与 dup 同谓词，
     // 投影违规行 `__sd_rn`（0 基）。行号读自引擎物化的 `sd_cur` 临时表
@@ -260,17 +265,14 @@ fn miss_guards(
     // 仅 miss_emu 路径产出：dup 行 = TOO_MANY_ROWS 异常行，交解释器
     // 单行重放复现 handler 副作用。
     let hcur_scan = guard_scan(
-        lq,
-        table,
         &format!("SELECT * FROM {}", crate::ir::set_oriented::SD_HCUR_TABLE),
-        dims,
-        filter,
+        &join,
     );
     let exc = format!("SELECT _cur.__sd_rn {hcur_scan} WHERE COALESCE(_b.__cnt, 0) > 1");
     let mixed = format!(
         "SELECT CAST((COUNT(*) FILTER (WHERE _b.__cnt IS NULL) > 0 AND COUNT(*) FILTER (WHERE _b.__cnt IS NOT NULL) > 0) AS BIGINT) {scan}"
     );
-    // 守卫/出口 SQL 内嵌 cur_scan，其 $v_ 参数与 tie_guard 同口径取
+    // 守卫 SQL 内嵌 cur_scan，其 $v_ 参数与 tie_guard 同口径取
     // lq.filter_binds；处理器赋值的帧变量绑定在此之上去重合并。
     let mut guards = vec![(mixed, lq.filter_binds.clone())];
     let mut out = None;
@@ -295,28 +297,22 @@ fn miss_guards(
             ),
             binds.clone(),
         ));
+        // 出口 SQL 由 prepare 拼装：投影首列 `_cur.__sd_rn`（最后一条 miss
+        // 行的游标序号），引擎据 `(rn, pc)` 裁决同目标多出口。
         out = Some(MissOut {
             pc: emu.pc,
             targets: emu.assigns.iter().map(|a| a.var.clone()).collect(),
-            sql: format!("SELECT {exprs} {scan} WHERE _b.__cnt IS NULL LIMIT 1"),
-            seg_sql: Some(format!(
-                "SELECT {exprs} {hcur_scan} WHERE _b.__cnt IS NULL AND _cur.__sd_rn >= __SD_LO__ AND _cur.__sd_rn < __SD_HI__ ORDER BY _cur.__sd_rn DESC LIMIT 1"
-            )),
+            exprs,
+            join,
             binds,
         });
     }
     (Some(dup), guards, out, Some((exc, lq.filter_binds.clone())))
 }
 
-/// 守卫共用的 FROM..ON 尾段：`(cur_scan) _cur LEFT JOIN`（维度分组
-/// 计数子查询）`_b ON 关联键`——与 guard_sql 同口径。
-fn guard_scan(
-    lq: &LookupQuery,
-    table: &Table,
-    cur_scan: &str,
-    dims: &[String],
-    filter: &str,
-) -> String {
+/// 守卫 `_b` 侧尾段：` LEFT JOIN (维度分组计数子查询) _b ON 关联键`
+/// ——与 guard_sql 同口径。
+fn guard_join(lq: &LookupQuery, table: &Table, dims: &[String], filter: &str) -> String {
     let group_by = dims.join(", ");
     let g_ons = lq
         .correlations
@@ -325,9 +321,14 @@ fn guard_scan(
         .collect::<Vec<_>>()
         .join(" AND ");
     format!(
-        "FROM ({cur_scan}) _cur LEFT JOIN (SELECT {group_by}, COUNT(*) AS __cnt FROM {}{filter} GROUP BY {group_by}) _b ON {g_ons}",
+        " LEFT JOIN (SELECT {group_by}, COUNT(*) AS __cnt FROM {}{filter} GROUP BY {group_by}) _b ON {g_ons}",
         table.qualified
     )
+}
+
+/// 守卫 FROM..ON 段：`(cur_scan) _cur` + `_b` 尾段。
+fn guard_scan(cur_scan: &str, join: &str) -> String {
+    format!("FROM ({cur_scan}) _cur{join}")
 }
 
 /// 关联键证据：逐键 (维表键列类型, 游标字段) + JOIN/守卫共用的维度列。
