@@ -1,0 +1,459 @@
+# Dimension 1: 参数与调用契约（IN/OUT/INOUT、DEFAULT、命名参数 =>、重载、PROCEDURE vs FUNCTION、IS/AS vs $$ LANGUAGE plpgsql）
+# 共 16 条真实案例
+
+[[case]]
+id = "D1-01"
+title = "PROCEDURE IN + OUT 参数回传（Oracle AS 风格）"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_func_return_out.sql:L73-L80 (expected: hw_func_return_out.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE test_return2(i IN INTEGER, j OUT INTEGER)
+AS
+BEGIN
+  j := i + 1;
+END;
+"""]
+call_routine = "test_return2"
+call_args = ["10", "null"]
+disposition = "PASS"
+expected_outs = { j = "11" }
+
+[[case]]
+id = "D1-02"
+title = "PROCEDURE 双 IN OUT 参数递增与跨过程写回"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_inout_param.sql:L13-L33 (expected: plpgsql_inout_param.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE proc1(a1 IN OUT INT, a2 IN OUT INT)
+IS
+BEGIN
+  a1 := a1 + 1;
+  a2 := a2 + 1;
+END;
+""", """
+CREATE OR REPLACE PROCEDURE proc2(o1 OUT INT, o2 OUT INT)
+IS
+  a1 INT := 1;
+  a2 INT := 2;
+BEGIN
+  proc1(a1, a2);
+  o1 := a1;
+  o2 := a2;
+END;
+"""]
+call_routine = "proc2"
+call_args = ["null", "null"]
+disposition = "PASS"
+expected_outs = { o1 = "2", o2 = "3" }
+
+[[case]]
+id = "D1-03"
+title = "尾部 DEFAULT 字面量参数省略调用"
+dimension = "D1"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/case_corpus_min_tax/sql/routines/routine.sql:L1-L7"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_def_lit(
+  p_a IN INTEGER,
+  p_b IN INTEGER DEFAULT 10,
+  p_c IN VARCHAR2 DEFAULT 'OK'
+) RETURN VARCHAR2 IS
+BEGIN
+  RETURN p_c || ':' || (p_a + p_b);
+END;
+"""]
+call_routine = "f_def_lit"
+call_args = ["5"]
+disposition = "PASS"
+expected_return = "OK:15"
+
+[[case]]
+id = "D1-04"
+title = "DEFAULT 非字面量表达式（DEFAULT SYSDATE）编译期拒绝"
+dimension = "D1"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/complex_procedure.sql:L1-L7"
+routines = ["""
+CREATE OR REPLACE PROCEDURE update_salary_def(
+  p_employee_id IN NUMBER,
+  p_effective_date IN DATE DEFAULT SYSDATE,
+  p_result OUT NUMBER
+) AS
+BEGIN
+  p_result := p_employee_id;
+END;
+"""]
+call_routine = "update_salary_def"
+call_args = ["1"]
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0203"
+
+[[case]]
+id = "D1-05"
+title = "过程体内命名参数调用 proc1(a1 => a1, a2 => a2)"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_inout_param.sql:L35-L47 (expected: plpgsql_inout_param.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE proc1_n(a1 IN OUT INT, a2 IN OUT INT)
+IS
+BEGIN
+  a1 := a1 + 1;
+  a2 := a2 + 10;
+END;
+""", """
+CREATE OR REPLACE PROCEDURE proc2_n(o1 OUT INT, o2 OUT INT)
+IS
+  v1 INT := 1;
+  v2 INT := 2;
+BEGIN
+  proc1_n(a1 => v1, a2 => v2);
+  o1 := v1;
+  o2 := v2;
+END;
+"""]
+call_routine = "proc2_n"
+call_args = ["null", "null"]
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0022"
+expected_msg_contains = "statement not yet supported"
+
+# P0 SEMANTIC_MISMATCH（待修复）：命名参数重排被静默按位置绑定，导致 10-3 错算成 3-10=-7
+[[case]]
+id = "D1-06"
+title = "乱序命名参数调用 f_sub(j => 3, i => 10)（期望 10 - 3 = 7）"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_function_default_value.sql:L5-L27 (expected: hw_function_default_value.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION test_sub1(i IN INTEGER, j IN INTEGER) RETURN INTEGER
+AS
+BEGIN
+  RETURN i - j;
+END;
+""", """
+CREATE OR REPLACE FUNCTION call_named_reordered RETURN INTEGER
+AS
+  v INTEGER;
+BEGIN
+  v := test_sub1(j => 3, i => 10);
+  RETURN v;
+END;
+"""]
+call_routine = "call_named_reordered"
+call_args = []
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "return = 7 (named binding: i=10, j=3 => 10 - 3 = 7)"
+actual_return = "-7"
+note = "SpinDuck 丢弃命名参数标签 => 按位置绑定为 (i=3, j=10)，静默返回 -7"
+
+[[case]]
+id = "D1-07"
+title = "同名不同元数过程重载（1 参与 2 参共存，调用先注册的 2 参版）"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_package.sql:L25-L30 (expected: hw_package.out)"
+routines = ["""
+CREATE OR REPLACE PACKAGE pkg_ov IS
+  PROCEDURE p_ov(col1 IN INT, res OUT INT);
+  PROCEDURE p_ov(col1 IN INT, col2 IN INT, res OUT INT);
+END pkg_ov;
+""", """
+CREATE OR REPLACE PACKAGE BODY pkg_ov IS
+  PROCEDURE p_ov(col1 IN INT, res OUT INT) IS
+  BEGIN
+    res := col1 * 10;
+  END;
+  PROCEDURE p_ov(col1 IN INT, col2 IN INT, res OUT INT) IS
+  BEGIN
+    res := col1 + col2;
+  END;
+END pkg_ov;
+"""]
+call_routine = "pkg_ov.p_ov"
+call_args = ["5", "null"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0151"
+expected_msg_contains = "缺少实参"
+note = "RoutineCatalog 以例程名作唯一键，后注册的重载覆盖先前重载，调用 2 参版报元数不足"
+
+[[case]]
+id = "D1-08"
+title = "包内函数带 OUT 参数按元数重载（先后调用 3 参与 4 参两重载）"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/out_param_func_overload.sql:L7-L67 (expected: out_param_func_overload.out)"
+routines = ["""
+CREATE OR REPLACE PACKAGE pkg_type AS
+  FUNCTION func(i1 IN INT, o1 OUT NUMBER, o2 OUT VARCHAR2) RETURN NUMBER;
+  FUNCTION func(i1 IN INT, i2 IN INT, o1 OUT NUMBER, o2 OUT VARCHAR2) RETURN NUMBER;
+END pkg_type;
+""", """
+CREATE OR REPLACE PACKAGE BODY pkg_type IS
+  FUNCTION func(i1 IN INT, o1 OUT NUMBER, o2 OUT VARCHAR2) RETURN NUMBER IS
+  BEGIN
+    o1 := 12.34;
+    o2 := 'test1';
+    RETURN 12.34;
+  END;
+  FUNCTION func(i1 IN INT, i2 IN INT, o1 OUT NUMBER, o2 OUT VARCHAR2) RETURN NUMBER IS
+  BEGIN
+    o1 := 43.21;
+    o2 := 'test2';
+    RETURN 43.21;
+  END;
+END pkg_type;
+""", """
+CREATE OR REPLACE PROCEDURE call_both_overloads(o_r1 OUT NUMBER, o_r2 OUT NUMBER) IS
+  a NUMBER;
+  b VARCHAR2(20);
+BEGIN
+  o_r1 := pkg_type.func(1, a, b);
+  o_r2 := pkg_type.func(1, 2, a, b);
+END;
+"""]
+call_routine = "call_both_overloads"
+call_args = ["null", "null"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0151"
+expected_msg_contains = "缺少实参 o2"
+note = "RoutineCatalog 不支持函数重载，4 参版覆盖 3 参版，调用 3 参版报 BIZ-0151"
+
+[[case]]
+id = "D1-09"
+title = "FUNCTION Oracle IS/AS + RETURN 标量返回"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_function_default_value.sql:L5-L12 (expected: hw_function_default_value.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION test_add1(i IN INTEGER, j IN INTEGER) RETURN INTEGER
+AS
+  temp INTEGER := 0;
+BEGIN
+  temp := j + i;
+  RETURN temp;
+END;
+"""]
+call_routine = "test_add1"
+call_args = ["19", "23"]
+disposition = "PASS"
+expected_return = "42"
+
+[[case]]
+id = "D1-10"
+title = "FUNCTION PG 风格 $$ LANGUAGE plpgsql 与 INOUT 参数"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_default_value_various_type.sql:L5-L13 (expected: plpgsql_default_value_various_type.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION func1(num2 INOUT INT, num3 INOUT INT) RETURNS INT
+AS $$
+DECLARE
+BEGIN
+  num2 := num2 + 9 + num3;
+  RETURN num2;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "func1"
+call_args = ["1", "5"]
+disposition = "PASS"
+expected_return = "15"
+expected_outs = { num2 = "15", num3 = "5" }
+
+[[case]]
+id = "D1-11"
+title = "FUNCTION 带 OUT 参数且以无值 RETURN 结束"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_func_return_out.sql:L7-L14 (expected: hw_func_return_out.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION test_return(i IN INTEGER, j OUT INTEGER)
+RETURN INTEGER
+AS
+BEGIN
+  j := i + 1;
+  RETURN;
+END;
+"""]
+call_routine = "test_return"
+call_args = ["7", "null"]
+disposition = "PASS"
+expected_outs = { j = "8" }
+
+[[case]]
+id = "D1-12"
+title = "FUNCTION 带 OUT 参数并显式 RETURN j"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_func_return_out.sql:L44-L51 (expected: hw_func_return_out.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION test_return1(i IN INTEGER, j OUT INTEGER)
+RETURN INTEGER
+AS
+BEGIN
+  j := i + 1;
+  RETURN j;
+END;
+"""]
+call_routine = "test_return1"
+call_args = ["7", "null"]
+disposition = "PASS"
+expected_return = "8"
+expected_outs = { j = "8" }
+
+[[case]]
+id = "D1-13"
+title = "RETURNS SETOF 表函数 + RETURN NEXT"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L1501-L1509 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE found_test_tbl(a INTEGER);",
+  "INSERT INTO found_test_tbl VALUES (1), (2);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION test_table_func_rec() RETURNS SETOF found_test_tbl AS $$
+DECLARE
+  rec RECORD;
+BEGIN
+  FOR rec IN SELECT a FROM found_test_tbl LOOP
+    RETURN NEXT rec;
+  END LOOP;
+  RETURN;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "test_table_func_rec"
+call_args = []
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0022"
+expected_msg_contains = "ReturnNext"
+
+[[case]]
+id = "D1-14"
+title = "无名位置参数 $1/$2 引用（PL 表达式未支持 Parameter(1)）"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/create_procedure.sql:L1-L7 (expected: create_procedure.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION test_pos_arg(INT, INT) RETURNS INT
+AS $$
+BEGIN
+  RETURN $1 + $2;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "test_pos_arg"
+call_args = ["4", "6"]
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0026"
+expected_msg_contains = "Parameter(1)"
+
+[[case]]
+id = "D1-15"
+title = "VARIADIC 数组形参与下标访问 arr[i]（ENG-0026）"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_function_default_value.sql:L13-L20 (expected: hw_function_default_value.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION test_select(i IN INTEGER, VARIADIC arr INTEGER[]) RETURN INTEGER
+AS
+  temp INTEGER := 0;
+BEGIN
+  temp := arr[i];
+  RETURN temp;
+END;
+"""]
+call_routine = "test_select"
+call_args = ["1", "2"]
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0026"
+expected_msg_contains = "Subscript"
+
+[[case]]
+id = "D1-16"
+title = "ogagila Pagila 函数 inventory_held_by_customer（LANGUAGE 在 AS $$ 前）"
+dimension = "D1"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/program/functions.sql:L106-L120"
+setup_sql = [
+  "CREATE TABLE rental(rental_id INTEGER, inventory_id INTEGER, customer_id INTEGER, return_date TIMESTAMP);",
+  "INSERT INTO rental VALUES (1, 100, 42, NULL), (2, 101, 43, TIMESTAMP '2025-01-02 10:00:00');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION inventory_held_by_customer(p_inventory_id INTEGER) RETURNS INTEGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_customer_id INTEGER;
+BEGIN
+  SELECT customer_id INTO v_customer_id
+    FROM rental
+   WHERE return_date IS NULL
+     AND inventory_id = p_inventory_id;
+  RETURN v_customer_id;
+END;
+$$;
+"""]
+call_routine = "inventory_held_by_customer"
+call_args = ["100"]
+disposition = "PASS"
+expected_return = "42"
+
+[[case]]
+id = "D1-17"
+title = "PG 单引号字符串体 AS 'BEGIN ... END;' LANGUAGE plpgsql"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L315-L325 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_single_quote_body(a INT, b INT) RETURNS INT AS '
+BEGIN
+  RETURN a + b;
+END;' LANGUAGE plpgsql;
+"""]
+call_routine = "f_single_quote_body"
+call_args = ["3", "4"]
+disposition = "PARSE_FAIL"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0064"
+expected_msg_contains = "解析器降级/静默丢弃"
+note = "ogsql-parser 未解析单引号函数体 AS '...'，被 SpinDuck 静默丢弃护栏拦截为 ENG-0064"
+
+[[case]]
+id = "D1-18"
+title = "CREATE PROCEDURE 带 SHIPPABLE IMMUTABLE 过程属性修饰符"
+dimension = "D1"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/create_procedure.sql:L1-L7 (expected: create_procedure.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE test_shippable(p_a IN INT, p_o OUT INT)
+SHIPPABLE IMMUTABLE
+AS
+BEGIN
+  p_o := p_a * 2;
+END;
+"""]
+call_routine = "test_shippable"
+call_args = ["6", "null"]
+disposition = "PASS"
+expected_outs = { p_o = "12" }

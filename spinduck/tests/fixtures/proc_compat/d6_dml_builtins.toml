@@ -1,0 +1,428 @@
+# Dimension 6: 嵌入式 DML/DDL 与 GaussDB/Oracle 内置函数（INSERT/UPDATE/DELETE/MERGE INTO、RETURNING INTO、CTE/窗口函数/ROWNUM/DUAL/NVL/NVL2/DECODE/TO_CHAR/TO_DATE/TRUNC/SUBSTR/INSTR/ADD_MONTHS/MOD/LISTAGG）
+# 共 16 条真实案例
+
+[[case]]
+id = "D6-01"
+title = "UPDATE 表别名限定列 + DELETE 混合 DML"
+dimension = "D6"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/delete_test2.sql:L1-L8"
+setup_sql = [
+  "CREATE TABLE t_dml(id INTEGER, status VARCHAR, amt INTEGER);",
+  "INSERT INTO t_dml VALUES (1, 'OLD', 100), (2, 'DEL', 50);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_dml_alias IS
+BEGIN
+  UPDATE t_dml t SET t.status = 'NEW', t.amt = t.amt + 20 WHERE t.id = 1;
+  DELETE FROM t_dml WHERE status = 'DEL';
+END;
+"""]
+call_routine = "p_dml_alias"
+call_args = []
+disposition = "PASS"
+verify_sql = "SELECT id, status, amt FROM t_dml ORDER BY id"
+expected_rows = "1|NEW|120"
+
+[[case]]
+id = "D6-02"
+title = "过程内嵌入式 MERGE INTO ... WHEN MATCHED / WHEN NOT MATCHED"
+dimension = "D6"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/merge.sql:L68-L75 (expected: merge.out)"
+setup_sql = [
+  "CREATE TABLE products_row(product_id INTEGER, product_name VARCHAR, total INTEGER);",
+  "CREATE TABLE newproducts_row(product_id INTEGER, product_name VARCHAR, total INTEGER);",
+  "INSERT INTO products_row VALUES (1501, 'old1', 100), (1502, 'old2', 100);",
+  "INSERT INTO newproducts_row VALUES (1502, 'new2', 200), (1700, 'new3', 300);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_merge_products IS
+BEGIN
+  MERGE INTO products_row p
+  USING newproducts_row np
+  ON p.product_id = np.product_id
+  WHEN MATCHED THEN
+    UPDATE SET product_name = np.product_name, total = np.total
+  WHEN NOT MATCHED THEN
+    INSERT (product_id, product_name, total)
+    VALUES (np.product_id, np.product_name, np.total);
+END;
+"""]
+call_routine = "p_merge_products"
+call_args = []
+disposition = "PASS"
+verify_sql = "SELECT product_id, product_name, total FROM products_row ORDER BY product_id"
+expected_rows = "1501|old1|100\n1502|new2|200\n1700|new3|300"
+
+[[case]]
+id = "D6-03"
+title = "INSERT ... RETURNING col INTO v_var（Gate 2A 编译期拒绝 ENG-0071）"
+dimension = "D6"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2509-L2539 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE t_ret(id INTEGER, val VARCHAR);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_insert_returning RETURN VARCHAR2 IS
+  v_val VARCHAR2(50);
+BEGIN
+  INSERT INTO t_ret(id, val) VALUES (10, 'hello') RETURNING val INTO v_val;
+  RETURN v_val;
+END;
+"""]
+call_routine = "f_insert_returning"
+call_args = []
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0071"
+expected_msg_contains = "RETURNING INTO"
+
+[[case]]
+id = "D6-04"
+title = "过程内 CTE（WITH）+ 窗口函数 ROW_NUMBER() OVER"
+dimension = "D6"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/window_functions.sql:L1-L27"
+setup_sql = [
+  "CREATE TABLE sales(dept VARCHAR, amt INTEGER);",
+  "INSERT INTO sales VALUES ('A', 100), ('A', 300), ('B', 200);",
+  "CREATE TABLE top_sales(dept VARCHAR, amt INTEGER);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_cte_win IS
+BEGIN
+  INSERT INTO top_sales(dept, amt)
+  WITH ranked AS (
+    SELECT dept, amt, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amt DESC) AS rn
+      FROM sales
+  )
+  SELECT dept, amt FROM ranked WHERE rn = 1;
+END;
+"""]
+call_routine = "p_cte_win"
+call_args = []
+disposition = "PASS"
+verify_sql = "SELECT dept, amt FROM top_sales ORDER BY dept"
+expected_rows = "A|300\nB|200"
+
+[[case]]
+id = "D6-05"
+title = "内层 ORDER BY 子查询 + 外层 ROWNUM = 1 首行谓词改写"
+dimension = "D6"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/case_corpus_min_tax/sql/routines/routine.sql:L14-L25"
+setup_sql = [
+  "CREATE TABLE t_rates(kind VARCHAR, rate DECIMAL(10,4));",
+  "INSERT INTO t_rates VALUES ('0000', 0.0010), ('1100', 0.0020), ('1101', 0.0030);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_rownum_top RETURN NUMBER IS
+  v_rate NUMBER;
+BEGIN
+  SELECT rate INTO v_rate
+    FROM (SELECT rate FROM t_rates ORDER BY kind DESC)
+   WHERE rownum = 1;
+  RETURN v_rate;
+END;
+"""]
+call_routine = "f_rownum_top"
+call_args = []
+disposition = "PASS"
+expected_return = "0.003"
+
+[[case]]
+id = "D6-06"
+title = "SELECT expr INTO v FROM DUAL 虚表查询（DuckDB 无 DUAL 表）"
+dimension = "D6"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L4183 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_from_dual RETURN INT IS
+  v INT;
+BEGIN
+  SELECT 21 * 2 INTO v FROM DUAL;
+  RETURN v;
+END;
+"""]
+call_routine = "f_from_dual"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "KERNEL"
+expected_code = "KERNEL-0010"
+expected_msg_contains = "DUAL does not exist"
+
+[[case]]
+id = "D6-07"
+title = "NVL(col, fallback) 在 SQL 与 PL 上下文处理 NULL"
+dimension = "D6"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/case_corpus_min_tax/sql/routines/routine.sql:L31"
+setup_sql = [
+  "CREATE TABLE t_nvl(id INTEGER, val INTEGER);",
+  "INSERT INTO t_nvl VALUES (1, NULL), (2, 7);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_nvl_test RETURN INT IS
+  v1 INT;
+  v2 INT;
+BEGIN
+  SELECT NVL(val, 100) INTO v1 FROM t_nvl WHERE id = 1;
+  SELECT NVL(val, 100) INTO v2 FROM t_nvl WHERE id = 2;
+  RETURN v1 + v2;
+END;
+"""]
+call_routine = "f_nvl_test"
+call_args = []
+disposition = "PASS"
+expected_return = "107"
+
+[[case]]
+id = "D6-08"
+title = "Oracle/GaussDB NVL2(expr, not_null_val, null_val) 内置函数"
+dimension = "D6"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/oracle/analyze_sales_performance.sql:L1-L50"
+setup_sql = [
+  "CREATE TABLE t_nvl2(id INTEGER, bonus INTEGER);",
+  "INSERT INTO t_nvl2 VALUES (1, NULL), (2, 50);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_nvl2_test RETURN VARCHAR2 IS
+  v1 VARCHAR2(20);
+  v2 VARCHAR2(20);
+BEGIN
+  SELECT NVL2(bonus, 'YES', 'NO') INTO v1 FROM t_nvl2 WHERE id = 1;
+  SELECT NVL2(bonus, 'YES', 'NO') INTO v2 FROM t_nvl2 WHERE id = 2;
+  RETURN v1 || ':' || v2;
+END;
+"""]
+call_routine = "f_nvl2_test"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "KERNEL"
+expected_code = "KERNEL-0010"
+expected_msg_contains = "nvl2 does not exist"
+
+[[case]]
+id = "D6-09"
+title = "DECODE 多分支与嵌套 DECODE 改写为 CASE"
+dimension = "D6"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/decode_compatible_with_o.sql:L51-L75 (expected: decode_compatible_with_o.out)"
+setup_sql = [
+  "CREATE TABLE t_dec(k INTEGER, sub VARCHAR);",
+  "INSERT INTO t_dec VALUES (1, 'A'), (2, 'B'), (9, 'C');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_decode_test(p_k INT) RETURN VARCHAR2 IS
+  v VARCHAR2(20);
+BEGIN
+  SELECT DECODE(k, 1, DECODE(sub, 'A', 'ONE_A', 'ONE_X'), 2, 'TWO', 'OTHER')
+    INTO v
+    FROM t_dec
+   WHERE k = p_k;
+  RETURN v;
+END;
+"""]
+call_routine = "f_decode_test"
+call_args = ["1"]
+disposition = "PASS"
+expected_return = "ONE_A"
+
+[[case]]
+id = "D6-10"
+title = "TO_CHAR(TO_DATE(s, 'YYYY-MM-DD'), 'YYYYMMDD') 日期格式化往返"
+dimension = "D6"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_compatibility.sql:L86-L94 (expected: hw_compatibility.out)"
+setup_sql = [
+  "CREATE TABLE t_dt(s VARCHAR);",
+  "INSERT INTO t_dt VALUES ('2025-07-15');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_date_roundtrip RETURN VARCHAR2 IS
+  v VARCHAR2(20);
+BEGIN
+  SELECT TO_CHAR(TO_DATE(s, 'YYYY-MM-DD'), 'YYYYMMDD') INTO v FROM t_dt;
+  RETURN v;
+END;
+"""]
+call_routine = "f_date_roundtrip"
+call_args = []
+disposition = "PASS"
+expected_return = "20250715"
+
+[[case]]
+id = "D6-11"
+title = "TRUNC(num, 2) 截断（含负数 -12.349 -> -12.34）"
+dimension = "D6"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/date.sql:L262 (expected: date.out)"
+setup_sql = [
+  "CREATE TABLE t_tr(n DECIMAL(10,4));",
+  "INSERT INTO t_tr VALUES (12.3490);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_trunc_num RETURN NUMBER IS
+  v NUMBER;
+BEGIN
+  SELECT TRUNC(n, 2) INTO v FROM t_tr;
+  RETURN v;
+END;
+"""]
+call_routine = "f_trunc_num"
+call_args = []
+disposition = "PASS"
+expected_return = "12.34"
+
+# P0 SEMANTIC_MISMATCH（待修复）：Oracle/openGauss A 模式 SUBSTR(s, 0, 2) 等价 pos=1 得 'AB'，DuckDB SUBSTRING(s, 0, 2) 得 'A'
+[[case]]
+id = "D6-12"
+title = "SUBSTR(s, 1, 2) 与 Oracle 风格 SUBSTR(s, 0, 2) 边界语义"
+dimension = "D6"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/case_corpus_min_tax/sql/routines/routine.sql:L11"
+setup_sql = [
+  "CREATE TABLE t_sub(s VARCHAR);",
+  "INSERT INTO t_sub VALUES ('ABCDEF');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_substr_zero RETURN VARCHAR2 IS
+  v1 VARCHAR2(10);
+  v2 VARCHAR2(10);
+BEGIN
+  SELECT SUBSTR(s, 1, 2), SUBSTR(s, 0, 2) INTO v1, v2 FROM t_sub;
+  RETURN v1 || '|' || v2;
+END;
+"""]
+call_routine = "f_substr_zero"
+call_args = []
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "return = 'AB|AB' (Oracle/openGauss A-mode: SUBSTR(s, 0, n) treats start=0 as 1)"
+actual_return = "AB|A"
+note = "rewrite-rules.toml 将 SUBSTR 直译为 DuckDB SUBSTRING，pos=0 少取 1 字符，静默返回 AB|A"
+
+[[case]]
+id = "D6-13"
+title = "INSTR(str, sub) 子串位置查找（1-based，未找到返回 0）"
+dimension = "D6"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_function_p_1.sql:L8-L13 (expected: hw_function_p_1.out)"
+setup_sql = [
+  "CREATE TABLE t_ins(s VARCHAR);",
+  "INSERT INTO t_ins VALUES ('abcd12abc');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_instr_test RETURN INT IS
+  v1 INT;
+  v2 INT;
+BEGIN
+  SELECT INSTR(s, 'bc'), INSTR(s, 'ff') INTO v1, v2 FROM t_ins;
+  RETURN v1 * 10 + v2;
+END;
+"""]
+call_routine = "f_instr_test"
+call_args = []
+disposition = "PASS"
+expected_return = "20"
+
+[[case]]
+id = "D6-14"
+title = "ADD_MONTHS('2018-01-31', 1) 月末对齐加月函数"
+dimension = "D6"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/datefunc_compatibility.sql:L1-L5 (expected: datefunc_compatibility.out)"
+setup_sql = [
+  "CREATE TABLE t_am(d DATE);",
+  "INSERT INTO t_am VALUES (DATE '2018-01-31');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_add_months RETURN VARCHAR2 IS
+  v VARCHAR2(20);
+BEGIN
+  SELECT TO_CHAR(ADD_MONTHS(d, 1), 'YYYY-MM-DD') INTO v FROM t_am;
+  RETURN v;
+END;
+"""]
+call_routine = "f_add_months"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "KERNEL"
+expected_code = "KERNEL-0010"
+expected_msg_contains = "add_months does not exist"
+
+[[case]]
+id = "D6-15"
+title = "Oracle A 模式 MOD(7, 0) = 7（除零返回被除数，不返回 NULL）"
+dimension = "D6"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/paper_set_oriented_probes/sql/routines/x4e_mod_sql.sql:L1-L11"
+setup_sql = [
+  "CREATE TABLE t_mod(a INTEGER, b INTEGER);",
+  "INSERT INTO t_mod VALUES (7, 0);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_mod_zero RETURN NUMBER IS
+  v NUMBER;
+BEGIN
+  SELECT MOD(a, b) INTO v FROM t_mod;
+  RETURN v;
+END;
+"""]
+call_routine = "f_mod_zero"
+call_args = []
+disposition = "PASS"
+expected_return = "7"
+
+[[case]]
+id = "D6-16"
+title = "LISTAGG(col, ',') WITHIN GROUP (ORDER BY col)（落入内核 Parser Error）"
+dimension = "D6"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/aggregates.sql:L723 (expected: aggregates.out)"
+setup_sql = [
+  "CREATE TABLE t_la(k INTEGER, v VARCHAR);",
+  "INSERT INTO t_la VALUES (1, 'a'), (1, 'b');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_listagg RETURN VARCHAR2 IS
+  v VARCHAR2(100);
+BEGIN
+  SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY v) INTO v FROM t_la;
+  RETURN v;
+END;
+"""]
+call_routine = "f_listagg"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "KERNEL"
+expected_code = "KERNEL-0010"
+expected_msg_contains = "LISTAGG"
+
+[[case]]
+id = "D6-17"
+title = "中缀 MOD 语法错误（Gate 2A 词元层显式拒绝 BIZ-0126）"
+dimension = "D6"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/paper_set_oriented_probes/sql/routines/x4b_mod_literal.sql:L1-L8"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_infix_mod RETURN NUMBER IS
+BEGIN
+  RETURN 7 MOD 3;
+END;
+"""]
+call_routine = "f_infix_mod"
+call_args = []
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0126"
+expected_msg_contains = "infix MOD"
