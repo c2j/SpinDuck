@@ -6617,3 +6617,45 @@ fold 与 ast.rs MOD 分支同口径分流：
   - `cargo test --features "cli,gauss" --lib` → exit 0（924 passed / 0 failed / 0 ignored）。
 - **规模登记**：新增函数均 ≤ 60 行（`compose_miss_outs` 39、`gated_cursor_rows` 26、`split_binds` 12、`miss_out_sql` 5、`miss_out_winners` 24、`miss_out_query` 27、`miss_out_rn` 9、`replace_outside_literals` 27、`substitute_hcur` 21、`cursor_rows` 12）；`vguard.rs` 688/700 行（`miss_guards` 67 行，改前 69 行已超 60 行上限，仍建议后续把 miss 仿真守卫组拆到 `vguard/miss.rs`）；`copy.rs` 700/700 行；既有超限文件 `lookup/mod.rs`（772 行）、`engine/set_oriented.rs`（1282 行，净减 12）本次未新增膨胀；测试文件均 ≤ 700 行。
 - **未触碰**：`docs/validation.md` L5444/L5647/L5726 的 PR #63 旧冲突标记原样保留（独立下一个 PR）。
+
+## V65. 按 SQL 精准过滤 `$v_` 绑定：`plan.binds` 整份直传的四处收口（2027-01-01）
+
+- **根因复现**（基线 `3b15fd8e`，含 PR #75/#76；其后 #77 仅改 `Cargo.toml`/`Cargo.lock`，零文件重叠；即 V64 登记的「既有旁路债务」另案）：`duckdb-rs`（`stmt.query(&HashMap)` / `execute`）**同时拒绝缺失与多余命名参数**，而 `ConversionPlan.binds` 是批写 / 物化 / 守卫 / 出口各条 SQL 占位符的**并集**（`planbinds::query_binds`：游标查询绑定 + 查找 `filter_binds` + 聚合静态绑定；再并入 `param_binds`：被批写 SQL / expr 守卫引用的 IN 形参）。混合计划的 `sd_cur` 在**计划期**即改读 `__SD_HCUR__`（`copy::sd_cur_cte(rn = true)`），因此 `plan.sql` / `seg_sql` 从一开始就不含游标 WHERE 占位符，`hcur_sql` 则只含游标行集占位符。执行链四处把整份 `plan.binds` 直传，`origin/main` 原码实测两类缺陷：
+  - **缺陷 1（硬失败）**：形参仅出现在游标 WHERE（INSERT 不引用）时，`exec_region_sql`（空异常集全行批写，`exec_plan = hp`）与 `exec_hybrid_segment`（duplicate hybrid 段批写）下发的 SQL 读 `__sd_hcur_N`、不含该占位符 → `KERNEL-0010: Invalid parameter name: v_p_i_filter`（`BatchAtomic` 调用返回 `Err`，同数据 `Off` 正常）；
+  - **缺陷 2（Converted 降级）**：形参仅出现在门控谓词 / INSERT / 查找过滤（游标 WHERE 不引用）时，`materialize_hcur` CTAS 多余参数 → `ROLLBACK` + `BEGIN` → `Ok(None)` → `HybridHcurMaterializeFailed` 静默串行回退——结果正确，但默认模式（`batch_commit=false`）下混合资格被整体放弃，报告为 `Skipped`；
+  - **双形态确认**：`batch_commit=true`（非 hcur）的 `plan.sql` 仍保留游标 WHERE 占位符（`sd_cur` CTE 内嵌 `cursor_rows`），同一数据下各场景均为 `Converted`；`batch_commit=false`（hcur 改写态）不再含。
+- **全链路 SQL / 绑定盘点**（实际发往 DuckDB 的每条 SQL × 绑定来源）：
+
+  | # | 执行点 | SQL | 改前绑定 | 改后绑定 | 判定 |
+  |---|---|---|---|---|---|
+  | 1 | `exec_region_sql`（`batch_commit=true`，非 hcur） | `plan.sql`（`sd_cur` CTE 内嵌游标行集，含 WHERE 占位符） | `plan.binds` 整份 | `used_binds(plan.sql, plan.binds)` | 改前即绿（占位符全被引用）；本次统一收口 |
+  | 2 | `exec_region_sql`（`batch_commit=false`，空异常集全行批写） | `hp.sql`（`sd_cur` 读 `__sd_hcur_N`） | `plan.binds` 整份 | `used_binds(hp.sql, …)` | **红→绿**：游标 WHERE 独占形参 KERNEL-0010 |
+  | 3 | `exec_hybrid_segment`（duplicate hybrid 段批写） | `hp.seg_sql`（`__SD_LO__` / `__SD_HI__` → 段字面量） | `plan.binds` 整份 | `used_binds(seg_sql, …)` | **红→绿**：同上 |
+  | 4 | `materialize_hcur`（入口物化） | `CREATE OR REPLACE TEMP TABLE __sd_hcur_N AS <hcur_sql>` | `plan.binds` 整份 | `hcur_bind_map` = `used_binds(hcur_sql, plan.binds)` | **红→绿**：门控 / INSERT / 查找独占形参 HybridHcurMaterializeFailed |
+  | 5 | `ensure_hcur`（段前重建） | `<hcur_sql> LIMIT 0` | `plan.binds` 整份 | 同 #4 | 同口径收口（重建路径，本次未单独构造触发条件） |
+  | 6 | `entry_ok`：`top1_guards` / `expr_guards`（dup / mixed / uniform / 写守卫） | 各守卫 SQL | `BoundGuard.1`（计划期 `bind_guards` / `fill_binds` 按 token 过滤） | 不变 | 已逐 SQL 配对 |
+  | 7 | `exc_rows`：`hp.exc_guards` | `SELECT _cur.__sd_rn FROM (SELECT * FROM __SD_HCUR__) _cur …` | `BoundGuard.1`（`fill_binds`） | 不变 | 已逐 SQL 配对 |
+  | 8 | `sync_hybrid_segment_frame`：`hybrid_frame_syncs` | `sync.sql`（段占位符替换后） | `sync.binds`（计划期 `collect_used_binds`） | 经统一 helper | 已配对（PR #63） |
+  | 9 | `miss_out_winners`：`miss_outs` | `mo.sql` / `mo.seg_sql`（`__SD_RANGE__` 替换后） | `mo.binds` / `mo.seg_binds`（`split_binds`） | 经统一 helper | 已配对（PR #75 F1） |
+  | 10 | `materialize_fn_preludes` | `p.distinct_sql` | `FnPrelude.binds`（编译期站点绑定） | 不变 | 与解释器 OpenCursor 同口径 |
+  | 11 | `pick_arm` 判别式 / `route_guards` / `materialize_views` / `so_materializations_intact` / `rebind_hcur_cursor` / `hcur_order_ok` / `load_hcur_rows` / `drop_hcur_table` | 无 `$v_` 占位符 | 空 `BindMap` | 不变 | — |
+
+- **最小修复**（`git diff --shortstat origin/main..HEAD -- spinduck/src/` = **5 files, +200/−24**；`engine/set_oriented.rs` 1282→1282 净 0）：
+  - `ir/set_oriented/planbinds.rs`（93→257 行，含单测 90 行）：新增统一 helper `used_binds(sql, binds)`——单遍字节扫描（`scan_param_tokens`）跳过单引号字符串字面量（`''` 为字面量内转义）与双引号标识符，只产出结构位置的 `$<ident>` **完整 token**（`$v_p_i_f` 与 `$v_p_i_flag` 是两个 token），按名精确匹配、保持绑定集原序、同名去重取先出现者。过滤只剔除未被引用的多余项；SQL 引用而绑定集缺失的占位符不在其职责内，仍原样暴露给内核（未新增任何吞错路径，盘点未发现缺失参数情形）。
+  - `ir/set_oriented/mod.rs`：`pub(crate) use planbinds::used_binds;`。
+  - `ir/set_oriented/hybrid_sync.rs`（280→274 行）：PR #75 的 `collect_used_binds`（`split_binds` / `build_one` 共用）改为委托同一 helper——行为等价（原 `shape::Tokens` 的整 token 精确匹配 ⟺ 结构位置完整 token 匹配；占位符名由 `BindSrc::placeholder` 归一小写），并消除原「分词失败 → 返回空绑定集」分支（新 helper 无失败路径）。
+  - `engine/set_oriented.rs`（+10/−10）：`exec_sql`（`exec_region_sql` / `exec_hybrid_segment` 的唯一汇合点）只解析 `used_binds(sql, binds)`；`materialize_hcur` / `ensure_hcur` 改调 `hcur_bind_map`；顺手修正一条错位文档注释（原描述已移至 `engine/hybrid_sync.rs` 的 `substitute_hcur`，却挂在 `shared_rows_slice` 上）。
+  - `engine/hybrid_sync.rs`（233→250 行）：新增 `hcur_bind_map(spec, plan, frame)`。
+- **TDD 先红后绿**（新增 `spinduck/tests/set_oriented_plan_binds_regression.rs`，618 行 14 用例；`#[path]` 复用 `common/miss_outs_order.rs`，逐值对账 `BatchAtomic` vs `Off` 的 rows / outs 并显式断言进入 `Converted` 的具体形态）：
+  - **红**（基线 `3b15fd8e` 原码实测 **1 passed / 13 failed**）：KERNEL-0010 ×3——`should_bind_cursor_where_param_only_in_cursor_sql_{verbatim,plain}`、`should_not_bind_placeholder_text_inside_string_literal`；HybridHcurMaterializeFailed ×10——`should_keep_converted_when_param_only_in_{gate_predicate,insert,lookup_filter}`、`should_bind_each_param_only_to_referencing_sql_in_combination`、`should_bind_combined_params_when_argument_values_are_null`、`…_when_gate_argument_is_null`、`should_bind_null_arguments_in_all_three_shapes`、`should_bind_on_empty_source_in_all_three_shapes`、`should_not_bind_prefix_colliding_param_{in_batch_sql,in_hcur_sql}`。`should_keep_converted_when_param_only_in_miss_out` 改前即绿（出口绑定由 PR #75 `split_binds` 自 `raw.binds` 携带，`plan.binds` 本就不含该形参），作为盘点闭环守护保留。
+  - **场景 × 三形态红矩阵**（临时探针实测，未提交）：游标 WHERE 独占（verbatim / 普通）与字面量场景 → 全行批写 `Err(KERNEL-0010: Invalid parameter name: v_p_i_filter` / `v_p_i_lit)`、`batch_commit=true` 纯非 hybrid `Converted`、duplicate hybrid 同 `Err`；门控独占与 INSERT 独占 → 全行批写与 duplicate hybrid 均 `Skipped(HybridHcurMaterializeFailed)`、纯非 hybrid `Converted`。
+  - **绿**：修复后 14/14。
+  - **变异核验**（helper 临时劣化后跑同一组用例）：裸子串 `sql.contains(ph)` → 3 红（字面量 + 双向前缀碰撞）；仅去引号感知 → 1 红（字面量）；仅去 token 边界（占位符前缀匹配）→ 2 红（前缀碰撞）——两个词法属性各被独立钉住。helper 单测 5 条（`''` 转义、前缀边界、引号外引用、空集 / 去重保序、多字节与非 `$v_` token）在裸子串变异下 4 红。
+- **本地全门禁**（`spinduck/`）：
+  - `cargo audit`（含 `.github/workflows/ci.yml` 全部 7 项构建期 `zip` `--ignore`）→ exit 0（0 vulnerabilities，7 allowed warnings）；
+  - `cargo fmt --all -- --check` → exit 0；
+  - `cargo clippy --all-features --tests -- -D warnings` → exit 0；
+  - `cargo test --features cli` → exit 0（81 suites，1545 passed / 0 failed / 1 ignored——`guard_set_oriented_hybrid_hcur.rs` 既有 `#[ignore]`；`set_oriented_plan_binds_regression.rs` 14/14、helper 单测 5/5）；
+  - `cargo test --features "cli,gauss" --lib` → exit 0（929 passed / 0 failed / 0 ignored）。
+- **规模登记**：新增函数均 ≤ 60 行（`scan_param_tokens` 23、`used_binds` 18、`skip_quoted` 15、`hcur_bind_map` 7、`collect_used_binds` 7）；既有超限文件 `engine/set_oriented.rs`（1282 行）净 0、`ir/set_oriented/mod.rs` 569→570；`planbinds.rs` 257/700；测试文件 618 ≤ 700。
+- **未触碰**：`Cargo.toml` / `Cargo.lock`（与 #77 零文件重叠）、`SqlExecutor` / `TraceSink` 接缝签名、既有测试与 golden 期望、`entry::bind_guards` / `generate::fill_binds`（已按 token 逐 SQL 过滤，口径不变）。
