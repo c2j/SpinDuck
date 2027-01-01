@@ -30,6 +30,7 @@ mod viewdep;
 
 pub(crate) use entry::{entry_ok, exc_rows, ConversionPlan, Discriminator, FnPrelude, MissOut};
 pub(crate) use hybrid::HybridSpec;
+pub(crate) use planbinds::used_binds;
 
 use super::{AssignTarget, BinOp, BindSrc, CursorSource, IrExpr, IrProg, IrStmt, VarName};
 use crate::catalog::{CompiledRoutine, ParamMode};

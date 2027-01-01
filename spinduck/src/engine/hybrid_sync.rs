@@ -6,12 +6,15 @@
 //! `miss_out` 候选裁决（CE1）由非混合/混合两条路径共用：同目标变量的
 //! 多个出口按 `(cursor_rn, stmt_pc)` 字典序最大者胜出。混合物化表占位符
 //! `__SD_HCUR__` 的引号感知替换（`substitute_hcur` / `replace_outside_literals`）
-//! 亦在此承载。
+//! 与物化 CTAS 的按 SQL 引用过滤绑定（`hcur_bind_map`）亦在此承载。
 
 use super::Engine;
 use crate::catalog::CompiledRoutine;
 use crate::error::EngineError;
-use crate::ir::set_oriented::{ConversionPlan, MissOut, SD_RANGE_PLACEHOLDER};
+use crate::exec::BindMap;
+use crate::ir::set_oriented::{
+    used_binds, ConversionPlan, HybridSpec, MissOut, SD_RANGE_PLACEHOLDER,
+};
 use crate::ir::{BindSrc, VarName};
 use crate::runtime::Frame;
 use crate::value::SpinValue;
@@ -230,4 +233,18 @@ pub(super) fn substitute_hcur(plan: &ConversionPlan, name: &str) -> ConversionPl
         }
     }
     p
+}
+
+/// `sd_cur` 物化 CTAS（`materialize_hcur` 入口物化 / `ensure_hcur` 重建）的
+/// 按名绑定：`hcur_sql` 只含游标行集的占位符，门控谓词 / INSERT / 查找过滤
+/// 独占的 `$v_` 形参不在其中——按 SQL 实际引用过滤 `plan.binds` 后再解析
+/// （`used_binds`）。整份直传会以多余命名参数让 CTAS 失败，静默退化为
+/// `HybridHcurMaterializeFailed` 串行回退（`Converted` 降级）；被引用而
+/// 绑定集缺失的占位符仍原样暴露给内核。
+pub(super) fn hcur_bind_map(
+    spec: &HybridSpec,
+    plan: &ConversionPlan,
+    frame: &Frame,
+) -> Result<BindMap, EngineError> {
+    crate::runtime::interp::resolve_binds(&used_binds(&spec.hcur_sql, &plan.binds), frame)
 }

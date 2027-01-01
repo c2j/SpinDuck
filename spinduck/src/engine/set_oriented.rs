@@ -7,8 +7,8 @@ use crate::catalog::CompiledRoutine;
 use crate::error::EngineError;
 use crate::exec::{SqlExecutor, TraceSink};
 use crate::ir::set_oriented::{
-    entry_ok, Arm, ConversionPlan, Discriminator, OptimizeCtx, Report, SetOrientedMode, SkipReason,
-    Status,
+    entry_ok, used_binds, Arm, ConversionPlan, Discriminator, OptimizeCtx, Report, SetOrientedMode,
+    SkipReason, Status,
 };
 use crate::runtime::{Frame, RunControl, RunLimits, RunOutcome, RunSpan};
 
@@ -597,9 +597,10 @@ impl Engine {
         self.exec_sql(&plan.sql, &plan.binds, frame, sink)
     }
 
-    /// 集合区域 SQL 的直发执行（混合分段复用同一 trace/绑定口径）：
-    /// 先 `IrStmt` variant `SqlExec` 埋点，再 `TraceEvent::SqlExec`，
-    /// 最后下发执行并返回影响行数。
+    /// 集合区域 SQL 的直发执行（混合分段复用同一 trace/绑定口径）：先发
+    /// `IrStmt` variant `SqlExec`，再发 `TraceEvent::SqlExec`，返回影响行数。
+    /// 只传该 SQL 在引号外以完整 token 实际引用的绑定（`used_binds`）：hcur 形态
+    /// 的 `sql`/`seg_sql` 读物化表、不再含游标 WHERE 占位符，整份直传即多余参数。
     fn exec_sql(
         &self,
         sql: &str,
@@ -610,7 +611,7 @@ impl Engine {
         if sink.is_enabled() {
             sink.on_event(crate::exec::TraceEvent::IrStmt { variant: "SqlExec" });
         }
-        let bound = crate::runtime::interp::resolve_binds(binds, frame)?;
+        let bound = crate::runtime::interp::resolve_binds(&used_binds(sql, binds), frame)?;
         let t = std::time::Instant::now();
         let out = self.ex.execute(sql, &bound);
         if sink.is_enabled() {
@@ -870,7 +871,7 @@ impl Engine {
             return Ok(None);
         }
         let name = format!("__sd_hcur_{}", next_hcur_seq());
-        let bm = crate::runtime::interp::resolve_binds(&plan.binds, frame)?;
+        let bm = super::hybrid_sync::hcur_bind_map(spec, plan, frame)?;
         let ddl = format!("CREATE OR REPLACE TEMP TABLE {name} AS {}", spec.hcur_sql);
         if self.ex.execute(&ddl, &bm).is_err() {
             // DDL 失败会把事务打入 aborted 态（KERNEL-0010），直接
@@ -1004,7 +1005,7 @@ impl Engine {
                 "hybrid rebuild without frozen cursor rows",
             ));
         };
-        let bm = crate::runtime::interp::resolve_binds(&plan.binds, frame)?;
+        let bm = super::hybrid_sync::hcur_bind_map(spec, plan, frame)?;
         let ddl = format!(
             "CREATE OR REPLACE TEMP TABLE {name} AS {} LIMIT 0",
             spec.hcur_sql
@@ -1259,8 +1260,7 @@ fn next_hcur_seq() -> u64 {
     HCUR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `__SD_HCUR__` 占位符 → 实际临时表名：批写/段模板/异常守卫 SQL
-/// 全部替换（`route_alt` 仅入口期消费，此后不再执行，不替换）。
+/// 游标冻结行集（`shared_rows`）的切片视图：`ensure_hcur` 重建前的位置校验入参。
 fn shared_rows_slice(
     shared: &Option<std::sync::Arc<Vec<crate::exec::Row>>>,
 ) -> Option<&[crate::exec::Row]> {

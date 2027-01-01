@@ -9,7 +9,7 @@
 use super::entry;
 use super::hybrid::FrameSync;
 use super::lookup::{typed_case, MissOut, ResolvedLookup};
-use super::{shape, BindSrc, VarName, SD_HCUR_TABLE, SD_RANGE_PLACEHOLDER};
+use super::{BindSrc, VarName, SD_HCUR_TABLE, SD_RANGE_PLACEHOLDER};
 
 /// 占位符绑定列表（按名）。
 type BindList = Vec<(String, BindSrc)>;
@@ -261,20 +261,14 @@ fn register_rec(
     }
 }
 
+/// 按 `sql` 实际引用的占位符收集绑定：复用统一的引号感知 + 完整 token
+/// 边界感知过滤（`planbinds::used_binds`），`plan_binds` 先于 `extra_binds`
+/// 并按名去重。门控谓词与游标 WHERE 可引入前序跳行查找/游标查询的 `$v_`
+/// 形参绑定，按 token 出现情况从全量计划绑定补齐（与守卫 fill_binds 同口径）。
 fn collect_used_binds(
     sql: &str,
     plan_binds: &[(String, BindSrc)],
     extra_binds: &[(String, BindSrc)],
 ) -> Vec<(String, BindSrc)> {
-    let Some(tokens) = shape::Tokens::new(sql) else {
-        return Vec::new();
-    };
-    let words = tokens.words();
-    let mut used: Vec<(String, BindSrc)> = Vec::new();
-    for (ph, src) in plan_binds.iter().chain(extra_binds.iter()) {
-        if words.iter().any(|w| w == ph) && !used.iter().any(|(p, _)| p == ph) {
-            used.push((ph.clone(), src.clone()));
-        }
-    }
-    used
+    super::planbinds::used_binds(sql, plan_binds.iter().chain(extra_binds.iter()))
 }
