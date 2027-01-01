@@ -509,7 +509,7 @@ fn should_bind_combined_params_when_gate_argument_is_null() {
 }
 
 #[test]
-fn should_bind_null_arguments_in_all_three_shapes() {
+fn should_bind_null_arguments_in_full_range_batch_and_pure_non_hybrid() {
     // 全 NULL 实参（夹具 `run_mode` 的 arity 口径）：游标 `tag = NULL` 恒不
     // 成立 → 空游标 → 异常集必空；物化 CTAS / 批写 SQL / 出口 SQL 各自以
     // NULL 绑定求值，批写 0 行、出口无 miss 行，OUT 保持循环前初值 '0'。
@@ -521,9 +521,10 @@ fn should_bind_null_arguments_in_all_three_shapes() {
 }
 
 #[test]
-fn should_bind_on_empty_source_in_all_three_shapes() {
+fn should_bind_on_empty_source_in_full_range_batch_and_pure_non_hybrid() {
     // 源表为空（`cur_rows` 零行，全 NULL 实参）：同样落「空异常集 → 全行
-    // 批写」，三形态均 Converted 且结果行 / OUT 与 Off 一致（空行、'0'）。
+    // 批写」；两条 Converted 形态（全行批写 / `batch_commit` 纯非 hybrid）
+    // 的结果行 / OUT 均与 Off 一致（空行、'0'），不含 duplicate hybrid。
     let proc = proc(&three_params_spec());
     let mut seeds = dup_seeds();
     seeds.cur = Vec::new();
