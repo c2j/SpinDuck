@@ -1,0 +1,424 @@
+# Dimension 2: 变量、类型与赋值（%TYPE/%ROWTYPE/RECORD/集合、CONSTANT/NOT NULL、SELECT INTO、NO_DATA_FOUND/TOO_MANY_ROWS、NULL 三值逻辑）
+# 共 16 条真实案例
+
+[[case]]
+id = "D2-01"
+title = "%TYPE 锚定表列声明变量并赋值返回"
+dimension = "D2"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/case_corpus_stock_kind/sql/routines/routine.sql:L1-L25"
+setup_sql = [
+  "CREATE TABLE dic_stock_kind_sub(begin_code VARCHAR, end_code VARCHAR, market_code VARCHAR, stock_kind VARCHAR);",
+  "INSERT INTO dic_stock_kind_sub VALUES ('600000', '609999', 'SH', 'A_STK');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION fnc_stock_kind_type(
+  p_code IN VARCHAR2,
+  p_mkt  IN VARCHAR2
+) RETURN VARCHAR2 IS
+  v_kind dic_stock_kind_sub.stock_kind%TYPE;
+BEGIN
+  SELECT t.stock_kind
+    INTO v_kind
+    FROM dic_stock_kind_sub t
+   WHERE p_code BETWEEN t.begin_code AND t.end_code
+     AND t.market_code = p_mkt
+     AND rownum = 1;
+  RETURN v_kind;
+END;
+"""]
+call_routine = "fnc_stock_kind_type"
+call_args = ["'600519'", "'SH'"]
+disposition = "PASS"
+expected_return = "A_STK"
+
+[[case]]
+id = "D2-02"
+title = "游标 %ROWTYPE 整行 FETCH 与字段读取"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_cursor_rowtype.sql:L20-L53 (expected: plpgsql_cursor_rowtype.out)"
+setup_sql = [
+  "CREATE TABLE test_emp(id INTEGER, first_name VARCHAR, last_name VARCHAR);",
+  "INSERT INTO test_emp VALUES (100, 'John', 'Doe'), (101, 'Jane', 'Smith');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_cur_rowtype(p_id INT) RETURN VARCHAR2 IS
+  CURSOR cur_emp IS
+    SELECT id, first_name, last_name FROM test_emp WHERE id = p_id;
+  v_rec cur_emp%ROWTYPE;
+BEGIN
+  OPEN cur_emp;
+  FETCH cur_emp INTO v_rec;
+  CLOSE cur_emp;
+  RETURN v_rec.first_name || ' ' || v_rec.last_name;
+END;
+"""]
+call_routine = "f_cur_rowtype"
+call_args = ["100"]
+disposition = "PASS"
+expected_return = "John Doe"
+
+[[case]]
+id = "D2-03"
+title = "表 %ROWTYPE 变量接收 SELECT INTO（单目标整行）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L1513-L1520 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE emp_row(id INTEGER, ename VARCHAR);",
+  "INSERT INTO emp_row VALUES (1, 'ALICE');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_tbl_rowtype(p_id INT) RETURN VARCHAR2 IS
+  v_row emp_row%ROWTYPE;
+BEGIN
+  SELECT id, ename INTO v_row FROM emp_row WHERE id = p_id;
+  RETURN v_row.ename;
+END;
+"""]
+call_routine = "f_tbl_rowtype"
+call_args = ["1"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0121"
+expected_msg_contains = "is not a record"
+
+# P0 SEMANTIC_MISMATCH（待修复）：TYPE .. IS RECORD 声明被编译期忽略，字段写入未落到记录槽，静默返回 NULL
+[[case]]
+id = "D2-04"
+title = "TYPE rec_type IS RECORD 自定义记录字段读写"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L4170-L4181 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION test_record_func1(p_w VARCHAR2) RETURNS VARCHAR2 AS $$
+DECLARE
+  TYPE rec_type IS RECORD (name VARCHAR2(20), epno INT := 10);
+  employer rec_type;
+BEGIN
+  employer.name := 'WARD';
+  employer.epno := 18;
+  RETURN employer.name || ':' || employer.epno;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "test_record_func1"
+call_args = ["'abc'"]
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "return = 'WARD:18'"
+actual_return = "NULL"
+note = "PlDeclaration::Type(Record) 在 ir/control.rs 被 _ => {} 跳过，employer.name/epno 赋值与读取静默返回 NULL"
+
+[[case]]
+id = "D2-05"
+title = "TYPE arr IS TABLE OF INTEGER 集合类型（Gate 2A 拒绝）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_inout_param.sql:L50-L62 (expected: plpgsql_inout_param.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE proc_table_of(o_val OUT INT) IS
+  TYPE arr IS TABLE OF INTEGER;
+  a2 arr;
+BEGIN
+  a2(1) := 2;
+  o_val := a2(1);
+END;
+"""]
+call_routine = "proc_table_of"
+call_args = ["null"]
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0071"
+
+[[case]]
+id = "D2-06"
+title = "TYPE arr IS VARRAY(10) OF VARCHAR 集合类型（Gate 2A 拒绝）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_nest_compile.sql:L13-L29 (expected: plpgsql_nest_compile.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE proc_varray(o_val OUT VARCHAR2) AS
+DECLARE
+  TYPE arra IS VARRAY(10) OF VARCHAR;
+  a arra;
+BEGIN
+  a(1) := 'a';
+  o_val := a(1);
+END;
+"""]
+call_routine = "proc_varray"
+call_args = ["null"]
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0071"
+
+# P0 SEMANTIC_MISMATCH（待修复）：CONSTANT 变量约束未校验，静默允许重新赋值
+[[case]]
+id = "D2-07"
+title = "CONSTANT 常量被重新赋值（openGauss 必报常量不可改错）"
+dimension = "D2"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/custom_functions_procedure.sql:L8-L12"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_const_mutate RETURN NUMBER IS
+  c_tax_rate CONSTANT NUMBER := 0.08;
+BEGIN
+  c_tax_rate := 0.99;
+  RETURN c_tax_rate;
+END;
+"""]
+call_routine = "f_const_mutate"
+call_args = []
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "ERROR: variable \"c_tax_rate\" is declared CONSTANT"
+actual_return = "0.99"
+note = "SpinDuck 未追踪 Variable.is_constant，静默覆写常量并返回 0.99"
+
+# P0 SEMANTIC_MISMATCH（待修复）：NOT NULL 局部变量约束未校验，静默接受 NULL
+[[case]]
+id = "D2-08"
+title = "NOT NULL 变量赋 NULL 违约（openGauss 必报非空约束错）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L4173-L4189 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_not_null_violation RETURN INT IS
+  v_num INT NOT NULL := 10;
+BEGIN
+  v_num := NULL;
+  RETURN v_num;
+END;
+"""]
+call_routine = "f_not_null_violation"
+call_args = []
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "ERROR: null value cannot be assigned to variable \"v_num\" declared NOT NULL"
+actual_return = "NULL"
+note = "SpinDuck 未校验 Variable.not_null，静默写入 NULL 并返回 NULL"
+
+[[case]]
+id = "D2-09"
+title = "SELECT INTO 单行多列赋值"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_cursor_part2.sql:L9-L20 (expected: hw_cursor_part2.out)"
+setup_sql = [
+  "CREATE TABLE t1(v1 INTEGER, v2 VARCHAR);",
+  "INSERT INTO t1 VALUES (1, 'abc1'), (2, 'abc2');",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE sp_sel_into(p_id IN INT, o_id OUT INT, o_txt OUT VARCHAR2) AS
+BEGIN
+  SELECT v1, v2 INTO o_id, o_txt FROM t1 WHERE v1 = p_id;
+END;
+"""]
+call_routine = "sp_sel_into"
+call_args = ["2", "null", "null"]
+disposition = "PASS"
+expected_outs = { o_id = "2", o_txt = "abc2" }
+
+[[case]]
+id = "D2-10"
+title = "SELECT INTO 0 行触发 NO_DATA_FOUND（BIZ-0100）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L254-L275 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE t_empty(id INTEGER, name VARCHAR);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_ndf(p_id INT) RETURN VARCHAR2 IS
+  v_name VARCHAR2(50);
+BEGIN
+  SELECT name INTO v_name FROM t_empty WHERE id = p_id;
+  RETURN v_name;
+END;
+"""]
+call_routine = "f_ndf"
+call_args = ["999"]
+disposition = "PASS"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0100"
+expected_msg_contains = "NO_DATA_FOUND"
+
+[[case]]
+id = "D2-11"
+title = "SELECT INTO 多行触发 TOO_MANY_ROWS（BIZ-0101）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_dynamic_sql.sql:L32-L54 (expected: hw_dynamic_sql.out)"
+setup_sql = [
+  "CREATE TABLE t_multi(id INTEGER, name VARCHAR);",
+  "INSERT INTO t_multi VALUES (1, 'a'), (2, 'b');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_tmr RETURN VARCHAR2 IS
+  v_name VARCHAR2(50);
+BEGIN
+  SELECT name INTO v_name FROM t_multi;
+  RETURN v_name;
+END;
+"""]
+call_routine = "f_tmr"
+call_args = []
+disposition = "PASS"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0101"
+expected_msg_contains = "TOO_MANY_ROWS"
+
+[[case]]
+id = "D2-12"
+title = "SELECT * INTO RECORD 变量（运行期非记录错 BIZ-0121）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L221 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE pfield(name VARCHAR, comment VARCHAR);",
+  "INSERT INTO pfield VALUES ('PF1', 'ok');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_sel_star(p_name VARCHAR2) RETURN VARCHAR2 IS
+  pfrec RECORD;
+BEGIN
+  SELECT * INTO pfrec FROM pfield WHERE name = p_name;
+  RETURN pfrec.comment;
+END;
+"""]
+call_routine = "f_sel_star"
+call_args = ["'PF1'"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0121"
+expected_msg_contains = "is not a record"
+
+[[case]]
+id = "D2-13"
+title = "GaussDB A 模式浮点除法精度（1 / 100.0 与 10 / 4 = 2.5）"
+dimension = "D2"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/paper_set_oriented_probes/sql/routines/x4_numeric_division.sql:L1-L30"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_num_div RETURN NUMBER IS
+  v NUMBER;
+BEGIN
+  v := 10 / 4 + 1 / 100.0;
+  RETURN v;
+END;
+"""]
+call_routine = "f_num_div"
+call_args = []
+disposition = "PASS"
+expected_return = "2.51"
+
+[[case]]
+id = "D2-14"
+title = "NULL 三值逻辑（NULL = NULL / NULL <> 1 / IS NULL / NOT NULL）"
+dimension = "D2"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/program/functions.sql:L128-L160"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_null_3vl RETURN VARCHAR2 IS
+  v_a INT := NULL;
+  v_b INT := NULL;
+  v_r VARCHAR2(20) := '';
+BEGIN
+  IF v_a = v_b THEN
+    v_r := v_r || 'E';
+  ELSE
+    v_r := v_r || 'N';
+  END IF;
+  IF v_a <> 1 THEN
+    v_r := v_r || 'X';
+  ELSE
+    v_r := v_r || 'Y';
+  END IF;
+  IF v_a IS NULL THEN
+    v_r := v_r || 'Z';
+  END IF;
+  RETURN v_r;
+END;
+"""]
+call_routine = "f_null_3vl"
+call_args = []
+disposition = "PASS"
+expected_return = "NYZ"
+
+[[case]]
+id = "D2-15"
+title = "Oracle A 模式字符串拼接 || 遇 NULL 视作空串（'A' || NULL || 'B' = 'AB'）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/goto.sql:L34-L37 (expected: goto.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_concat_null RETURN VARCHAR2 IS
+  v_mid VARCHAR2(10) := NULL;
+BEGIN
+  RETURN 'A' || v_mid || 'B';
+END;
+"""]
+call_routine = "f_concat_null"
+call_args = []
+disposition = "PASS"
+expected_return = "AB"
+
+# P0 SEMANTIC_MISMATCH（待修复）：NATURAL 预定义子类型非负约束未校验，静默接受负数
+[[case]]
+id = "D2-16"
+title = "预定义子类型 NATURAL 声明（负值应被 openGauss 拒绝）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_predefined_types.sql:L8-L29 (expected: plpgsql_predefined_types.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_natural_neg RETURN INT IS
+  v NATURAL := 5;
+BEGIN
+  v := -3;
+  RETURN v;
+END;
+"""]
+call_routine = "f_natural_neg"
+call_args = []
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "ERROR: value for domain natural violates check constraint"
+actual_return = "-3"
+note = "SpinDuck 未映射 NATURAL 子类型范围检查，静默返回 -3"
+
+[[case]]
+id = "D2-17"
+title = "PG 风格 SELECT INTO var col FROM ...（INTO 在列清单前）"
+dimension = "D2"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L259 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE t_pg_into(id INTEGER, name VARCHAR);",
+  "INSERT INTO t_pg_into VALUES (1, 'sys_a');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_pg_select_into(p_id INT) RETURNS VARCHAR2 AS $$
+DECLARE
+  v_name VARCHAR2(20);
+BEGIN
+  SELECT INTO v_name name FROM t_pg_into WHERE id = p_id;
+  RETURN v_name;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "f_pg_select_into"
+call_args = ["1"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "KERNEL"
+expected_code = "KERNEL-0010"
+expected_msg_contains = "Parser Error"
+note = "PG 风格 SELECT INTO var col FROM 改写/剥离 INTO 失败，下发给 DuckDB 报 Parser Error"

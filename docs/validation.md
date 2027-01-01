@@ -6669,3 +6669,45 @@ fold 与 ast.rs MOD 分支同口径分流：
   - `cargo test --features "cli,gauss" --lib` → exit 0（934 passed / 0 failed / 0 ignored；较初版 929 的增量 +5 为新增单测）。
 - **规模登记**：新增 / 改动函数均 ≤ 60 行（`scan_param_tokens` 35、`skip_block_comment` 18、`skip_dollar_quoted` 18、`param_binds_in` 17、`skip_quoted` 15、`used_binds` 13、`param_binds` 12、`fallback_tokens` 10、`skip_line_comment` 9、`hcur_bind_map` 7、`collect_used_binds` 7、`sql_tokens` 6、`has_token` 3）；既有超限文件 `engine/set_oriented.rs`（1282 行）净 0、`ir/set_oriented/mod.rs` 569→570；`planbinds.rs` 477/700；测试文件 619 / 441 / 249 行均 ≤ 700。
 - **未触碰**：`Cargo.toml` / `Cargo.lock`（与 #77 零文件重叠）、`SqlExecutor` / `TraceSink` 接缝签名、既有测试断言与 golden 期望（nit-3 仅重命名两条测试函数并修正其中一处注释，断言体未动；全程未新增任何 `#[allow]`）、`entry::bind_guards` / `generate::fill_binds`（已按 token 逐 SQL 过滤，口径不变）。
+
+## V66. 存储过程兼容能力验证与 120 条回归语料整理（2027-01-01）
+
+- **验证范围与基线**：基于 `origin/main`（`4fe4ce34`，含 PR #78 `25efff15` 与 PR #79 `4fe4ce34`），在分支 `test/opengauss-proc-compat-corpus` 上开展**纯验证 + 数据驱动回归语料整理**（零生产代码改动、零 `Cargo.toml`/`Cargo.lock` 改动、零既有测试/golden 改动）。
+- **新增资产**：
+  - 数据驱动夹具：`spinduck/tests/fixtures/proc_compat/d1_params_call.toml` ~ `d7_packages_batch.toml`（7 大维度，共 **120** 条去重真实可溯案例）；
+  - 精简回归 runner：`spinduck/tests/proc_compat_corpus.rs`（451 行，8 个 `#[test]` 入口：7 个维度套件 + `compat_corpus_integrity`；每条 `PASS` 案例同时核对 `SetOrientedMode::Off` 与 `Strict` 逐值一致，批处理游标案例 `D7-11`/`D7-15` 同时核对 `BatchAtomic == Off`；每条 `SEMANTIC_MISMATCH` 显式标记 `known_semantic_mismatch = true` 并锁定当前错值以便修复后立即翻红升级）；
+  - 持久化完整中文兼容验证报告：`/Users/c2j/Library/Application Support/orca/agy-sessions/d93b5cae3f1cf1262ff845cc70cfb936/brain/c1252bc2-dca9-4091-ba6c-745dfaaf5462/scratch/spinduck-proc-compat-report.md`。
+- **来源分布（120 条，严格只读采集）**：
+  - `openGauss-server` 官方回归（`https://gitee.com/opengauss/openGauss-server` @ `33f3e1485758e2d27287b608f89f5e2515451c30`，`src/test/regress/sql/*.sql` + `expected/*.out`）：**80 条**；
+  - 本机真实 GaussDB 存过仓库（**40 条**）：`c2j/SpinDuck@4fe4ce3`（15）、`c2j/SP-Complexity-Evaluator@773fa5f`（11）、`c2j/ogagila@b472aca`（10）、`c2j/codeweb@1e6ece9`（2）、`c2j/ogsql-parser@4c95051`（2）。
+- **6 类严格分级实测统计（120 条）**：
+
+  | 分组 / 维度 | 总数 | PASS | 通过率 | REJECTED_EXPECTED | PARSE_FAIL | COMPILE_GAP | RUNTIME_ERROR | SEMANTIC_MISMATCH (P0) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `opengauss_server` | 80 | 36 | 45.0% | 6 | 1 | 11 | 16 | 10 |
+  | `local_gauss` | 40 | 27 | 67.5% | 5 | 0 | 2 | 4 | 2 |
+  | D1 参数与调用契约 | 18 | 9 | 50.0% | 1 | 1 | 4 | 2 | 1 |
+  | D2 变量、类型与赋值 | 17 | 8 | 47.1% | 2 | 0 | 0 | 3 | 4 |
+  | D3 控制流与循环 | 17 | 11 | 64.7% | 1 | 0 | 1 | 2 | 2 |
+  | D4 游标与动态 SQL | 17 | 7 | 41.2% | 0 | 0 | 5 | 3 | 2 |
+  | D5 异常处理与事务控制 | 17 | 6 | 35.3% | 5 | 0 | 1 | 3 | 2 |
+  | D6 嵌入式 DML/DDL 与内置函数 | 17 | 10 | 58.8% | 2 | 0 | 0 | 4 | 1 |
+  | D7 包、嵌套调用与业务批处理 | 17 | 12 | 70.6% | 0 | 0 | 2 | 3 | 0 |
+  | **总计** | **120** | **63** | **52.5%** | **11** | **1** | **13** | **20** | **12** |
+
+- **P0 静默语义偏差发现（`SEMANTIC_MISMATCH`，12 条，均已锁定待修）**：
+  - `D5-10`（最危/数据完整性）：嵌套 `BEGIN..EXCEPTION` 子块内 `INSERT` 在异常被捕获时未回滚（DuckDB 1.5.5 无 savepoint），静默落表应回滚行 `2|inner_should_rollback`；
+  - `D1-06`：乱序命名参数 `test_sub1(j => 3, i => 10)` 丢失命名标签按位置绑定，静默返回 `-7`（真值 `7`）；
+  - `D4-14` / `D4-15`：隐式游标 `SQL%ROWCOUNT` / `SQL%FOUND` / `SQL%NOTFOUND` 在 DML 后未回填，静默返回 `0`/全假；
+  - `D5-03`：`EXCEPTION WHEN DIVISION_BY_ZERO` 未被 `cond_matches` 识别，静默落入 `WHEN OTHERS`；
+  - `D3-04` / `D3-05`：无 `ELSE` 的 `CASE` 未命中静默落穿（未抛 `CASE_NOT_FOUND`）；多值 `WHEN 3, 4, 8 THEN` 解析有损致整块 `CASE` 静默返回 `NULL`；
+  - `D2-04`：`TYPE .. IS RECORD` 被编译器跳过，字段读写静默返回 `NULL`（真值 `WARD:18`）；
+  - `D6-12`：`SUBSTR('ABCDEF', 0, 2)` 经 `SUBSTRING` 映射返回 `'A'`（Oracle/openGauss A 模式真值 `'AB'`）；
+  - `D2-07` / `D2-08` / `D2-16`：`CONSTANT` 常量覆写、`NOT NULL` 赋 `NULL`、`NATURAL` 赋负值 `-3` 均未校验而静默放行。
+- **本地全门禁**（`spinduck/`）：
+  - `cargo audit`（含 `.github/workflows/ci.yml` 全部 7 项构建期 `zip` `--ignore`）→ exit 0（284 个依赖，0 vulnerabilities，7 allowed warnings）；
+  - `cargo fmt --all -- --check` → exit 0；
+  - `cargo clippy --all-features --tests -- -D warnings` → exit 0；
+  - `cargo test --features cli` → exit 0（84 suites，1564 passed / 0 failed / 1 ignored——`guard_set_oriented_hybrid_hcur.rs` 既有 `#[ignore]`；新增 `proc_compat_corpus.rs` 8/8 覆盖全部 120 条案例，增量 +1 suite / +8 passed）；
+  - `cargo test --features "cli,gauss" --lib` → exit 0（934 passed / 0 failed / 0 ignored）。
+- **未触碰**：`spinduck/src/`、`spinduck/Cargo.toml`、`spinduck/Cargo.lock`、`SqlExecutor`/`TraceSink` 签名、既有测试与 golden 期望、伞仓所有文件。

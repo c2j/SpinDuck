@@ -1,0 +1,428 @@
+# Dimension 5: 异常处理与事务控制（内置异常、RAISE/RAISE_APPLICATION_ERROR、SQLCODE/SQLERRM、嵌套子块回滚、COMMIT/ROLLBACK、AUTONOMOUS_TRANSACTION）
+# 共 16 条真实案例
+
+[[case]]
+id = "D5-01"
+title = "EXCEPTION WHEN NO_DATA_FOUND 精准捕获"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L254-L275 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE t_ex1(id INTEGER, name VARCHAR);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_catch_ndf(p_id INT) RETURN VARCHAR2 IS
+  v_name VARCHAR2(50);
+BEGIN
+  SELECT name INTO v_name FROM t_ex1 WHERE id = p_id;
+  RETURN v_name;
+EXCEPTION
+  WHEN NO_DATA_FOUND THEN
+    RETURN 'NOT_FOUND';
+END;
+"""]
+call_routine = "f_catch_ndf"
+call_args = ["1"]
+disposition = "PASS"
+expected_return = "NOT_FOUND"
+
+[[case]]
+id = "D5-02"
+title = "EXCEPTION WHEN TOO_MANY_ROWS 精准捕获"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_dynamic_sql.sql:L32-L54 (expected: hw_dynamic_sql.out)"
+setup_sql = [
+  "CREATE TABLE t_ex2(id INTEGER, name VARCHAR);",
+  "INSERT INTO t_ex2 VALUES (1, 'a'), (2, 'b');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_catch_tmr RETURN VARCHAR2 IS
+  v_name VARCHAR2(50);
+BEGIN
+  SELECT name INTO v_name FROM t_ex2;
+  RETURN v_name;
+EXCEPTION
+  WHEN TOO_MANY_ROWS THEN
+    RETURN 'TOO_MANY';
+END;
+"""]
+call_routine = "f_catch_tmr"
+call_args = []
+disposition = "PASS"
+expected_return = "TOO_MANY"
+
+# P0 SEMANTIC_MISMATCH（待修复）：cond_matches 仅识别 others/no_data_found/too_many_rows，DIVISION_BY_ZERO 误落 WHEN OTHERS
+[[case]]
+id = "D5-03"
+title = "EXCEPTION WHEN DIVISION_BY_ZERO 捕获除零异常"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2248-L2258 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_catch_div0 RETURN VARCHAR2 IS
+  v NUMBER;
+BEGIN
+  v := 10 / 0;
+  RETURN 'OK:' || v;
+EXCEPTION
+  WHEN DIVISION_BY_ZERO THEN
+    RETURN 'DIV_ZERO';
+  WHEN OTHERS THEN
+    RETURN 'OTHER';
+END;
+"""]
+call_routine = "f_catch_div0"
+call_args = []
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "return = 'DIV_ZERO'"
+actual_return = "OTHER"
+note = "error.rs::cond_matches 未匹配 division_by_zero / zero_divide，静默落入 WHEN OTHERS 返回 OTHER"
+
+[[case]]
+id = "D5-04"
+title = "EXCEPTION WHEN OTHERS 记错并 RAISE 重抛给外层"
+dimension = "D5"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/dw/program/08-pkg-disclose.sql:L62-L65"
+setup_sql = [
+  "CREATE TABLE t_empty4(id INTEGER);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_rethrow RETURN VARCHAR2 IS
+  v_id INT;
+  v_flag VARCHAR2(20) := 'INIT';
+BEGIN
+  BEGIN
+    SELECT id INTO v_id FROM t_empty4 WHERE id = 1;
+  EXCEPTION
+    WHEN OTHERS THEN
+      v_flag := 'CAUGHT';
+      RAISE;
+  END;
+  RETURN v_flag;
+EXCEPTION
+  WHEN NO_DATA_FOUND THEN
+    RETURN v_flag || ':RETHROWN';
+END;
+"""]
+call_routine = "f_rethrow"
+call_args = []
+disposition = "PASS"
+expected_return = "CAUGHT:RETHROWN"
+
+[[case]]
+id = "D5-05"
+title = "RAISE '自定义消息' 被 WHEN OTHERS 捕获"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2242-L2247 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_raise_msg RETURN VARCHAR2 IS
+BEGIN
+  RAISE 'user exception';
+  RETURN 'UNREACHABLE';
+EXCEPTION
+  WHEN OTHERS THEN
+    RETURN 'CAUGHT_CUSTOM';
+END;
+"""]
+call_routine = "f_raise_msg"
+call_args = []
+disposition = "PASS"
+expected_return = "CAUGHT_CUSTOM"
+
+[[case]]
+id = "D5-06"
+title = "自定义异常 + PRAGMA EXCEPTION_INIT（Gate 2A 拒绝 ENG-0071）"
+dimension = "D5"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/complex_procedure.sql:L18-L20"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_pragma_exc RETURN VARCHAR2 IS
+  e_salary_out_of_range EXCEPTION;
+  PRAGMA EXCEPTION_INIT(e_salary_out_of_range, -20001);
+BEGIN
+  RAISE e_salary_out_of_range;
+EXCEPTION
+  WHEN e_salary_out_of_range THEN
+    RETURN 'OUT_OF_RANGE';
+END;
+"""]
+call_routine = "f_pragma_exc"
+call_args = []
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0071"
+
+[[case]]
+id = "D5-07"
+title = "RAISE_APPLICATION_ERROR(-20010, 'msg') 业务报错调用"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_custom_exception.sql:L38-L48 (expected: plpgsql_custom_exception.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE account_status(p_flag IN INT) IS
+BEGIN
+  IF p_flag < 0 THEN
+    RAISE_APPLICATION_ERROR(-20010, 'Account past due.');
+  END IF;
+END;
+"""]
+call_routine = "account_status"
+call_args = ["-1"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0150"
+expected_msg_contains = "RAISE_APPLICATION_ERROR not registered"
+
+[[case]]
+id = "D5-08"
+title = "RAISE 命名条件 + USING ERRCODE（openGauss 抛 SQLSTATE XX013）"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_condition_name.sql:L1-L6 (expected: plpgsql_condition_name.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE plpgsql_condition_name1() AS
+BEGIN
+  RAISE cannot_modify_xidbase USING ERRCODE = 'XX013';
+END;
+"""]
+call_routine = "plpgsql_condition_name1"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0200"
+expected_msg_contains = "cannot_modify_xidbase"
+note = "ogsql-parser 将条件名落入 message 且丢失 USING ERRCODE='XX013'，未触发 BIZ-0202 编译拒，运行期抛 BIZ-0200"
+
+[[case]]
+id = "D5-09"
+title = "EXCEPTION WHEN OTHERS 内读取 SQLCODE 与 SQLERRM"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2242-L2260 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE t_empty9(id INTEGER);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_sqlcode_errm(o_code OUT VARCHAR2, o_msg OUT VARCHAR2) IS
+  v INT;
+BEGIN
+  SELECT id INTO v FROM t_empty9 WHERE id = 1;
+EXCEPTION
+  WHEN OTHERS THEN
+    o_code := SQLCODE;
+    o_msg := SQLERRM;
+END;
+"""]
+call_routine = "p_sqlcode_errm"
+call_args = ["null", "null"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0122"
+expected_msg_contains = "__sqlcode"
+
+# P0 SEMANTIC_MISMATCH（待修复，严重数据完整性问题）：子块 EXCEPTION 捕获异常时未回滚子块内先前 DML
+[[case]]
+id = "D5-10"
+title = "嵌套子块 DML 后抛异常被捕获时应回滚子块内 DML（隐式子事务语义）"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2242-L2260 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE t_subtx(id INTEGER, tag VARCHAR);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_subblock_rollback IS
+  v INT;
+BEGIN
+  INSERT INTO t_subtx VALUES (1, 'outer');
+  BEGIN
+    INSERT INTO t_subtx VALUES (2, 'inner_should_rollback');
+    SELECT id INTO v FROM t_subtx WHERE id = 999;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      INSERT INTO t_subtx VALUES (3, 'handler');
+  END;
+END;
+"""]
+call_routine = "p_subblock_rollback"
+call_args = []
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "rows = '1|outer\\n3|handler' (row 2 rolled back by implicit subtransaction on EXCEPTION)"
+verify_sql = "SELECT id, tag FROM t_subtx ORDER BY id"
+actual_rows = "1|outer\n2|inner_should_rollback\n3|handler"
+note = "DuckDB 1.5.5 无 SAVEPOINT，SpinDuck 进入嵌套 EXCEPTION 块无隐式子事务回滚，静默持久化应回滚的行 2"
+
+[[case]]
+id = "D5-11"
+title = "未捕获异常自动回滚整个存储过程内先前 DML"
+dimension = "D5"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/dw/program/01-pkg-dim.sql:L23-L35"
+setup_sql = [
+  "CREATE TABLE t_rb_all(id INTEGER);",
+  "INSERT INTO t_rb_all VALUES (1);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_uncaught_rb IS
+  v INT;
+BEGIN
+  INSERT INTO t_rb_all VALUES (2);
+  SELECT id INTO v FROM t_rb_all WHERE id = 999;
+END;
+"""]
+call_routine = "p_uncaught_rb"
+call_args = []
+disposition = "PASS"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0100"
+verify_sql = "SELECT id FROM t_rb_all ORDER BY id"
+expected_rows = "1"
+
+[[case]]
+id = "D5-12"
+title = "过程内显式 COMMIT 持久化前段写入、随后 ROLLBACK 仅撤销后段写入"
+dimension = "D5"
+source_group = "local_gauss"
+source_ref = "c2j/ogsql-parser@4c95051:tests/regress/r010_function_side_effect/has_commit.sql:L1-L12"
+setup_sql = [
+  "CREATE TABLE t_tx_mid(id INTEGER);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_commit_then_rb IS
+BEGIN
+  INSERT INTO t_tx_mid VALUES (1);
+  COMMIT;
+  INSERT INTO t_tx_mid VALUES (2);
+  ROLLBACK;
+  INSERT INTO t_tx_mid VALUES (3);
+END;
+"""]
+call_routine = "p_commit_then_rb"
+call_args = []
+disposition = "PASS"
+verify_sql = "SELECT id FROM t_tx_mid ORDER BY id"
+expected_rows = "1\n3"
+
+[[case]]
+id = "D5-13"
+title = "SAVEPOINT + ROLLBACK TO SAVEPOINT（Gate 2A 编译期拒绝 ENG-0071）"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql_savepoint.sql:L11-L32 (expected: plpgsql_savepoint.out)"
+setup_sql = [
+  "CREATE TABLE pl_txn_t(tc1 INTEGER, tc2 INTEGER);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE sp_normal_1 IS
+BEGIN
+  INSERT INTO pl_txn_t VALUES (1, 1);
+  SAVEPOINT save_a;
+  INSERT INTO pl_txn_t VALUES (2, 2);
+  ROLLBACK TO SAVEPOINT save_a;
+END;
+"""]
+call_routine = "sp_normal_1"
+call_args = []
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0071"
+
+[[case]]
+id = "D5-14"
+title = "PRAGMA AUTONOMOUS_TRANSACTION 自治事务（Gate 2A 编译期拒绝 ENG-0071）"
+dimension = "D5"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/dw/program/00-pkg-etl-core.sql:L38-L44"
+setup_sql = [
+  "CREATE TABLE etl_run_log(run_id VARCHAR, step_name VARCHAR, status VARCHAR);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE log_start(p_run_id VARCHAR2, p_step VARCHAR2) IS
+  PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+  INSERT INTO etl_run_log(run_id, step_name, status)
+  VALUES (p_run_id, p_step, 'STARTED');
+END;
+"""]
+call_routine = "log_start"
+call_args = ["'R1'", "'STEP1'"]
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0071"
+
+[[case]]
+id = "D5-15"
+title = "SET TRANSACTION 过程内声明（Gate 2A 编译期拒绝 ENG-0071）"
+dimension = "D5"
+source_group = "local_gauss"
+source_ref = "c2j/ogsql-parser@4c95051:tests/regress/r010_function_side_effect/has_set_transaction.sql:L1-L10"
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_set_tx IS
+BEGIN
+  SET TRANSACTION READ ONLY;
+END;
+"""]
+call_routine = "p_set_tx"
+call_args = []
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0071"
+
+[[case]]
+id = "D5-16"
+title = "FORALL 批量 DML 语句（openGauss 批量绑定）"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_procedure.sql:L7-L33 (expected: hw_procedure.out)"
+setup_sql = [
+  "CREATE TABLE test_forall(a VARCHAR);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION test_forall_fn(IN iter INT) RETURNS INTEGER AS $$
+BEGIN
+  FORALL i IN 1..iter
+    INSERT INTO test_forall VALUES ('aa');
+  RETURN iter;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "test_forall_fn"
+call_args = ["3"]
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0022"
+expected_msg_contains = "ForAll"
+
+[[case]]
+id = "D5-17"
+title = "CREATE TRIGGER 顶层 DDL（Gate 2A 编译期显式拒绝 ENG-0071）"
+dimension = "D5"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/create_procedure.sql:L65-L70 (expected: create_procedure.out)"
+routines = ["""
+CREATE TRIGGER insert_trigger11
+BEFORE INSERT ON aaa
+FOR EACH ROW
+EXECUTE PROCEDURE tri_insert_func();
+"""]
+call_routine = "tri_insert_func"
+call_args = []
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0071"
+expected_msg_contains = "CREATE TRIGGER"

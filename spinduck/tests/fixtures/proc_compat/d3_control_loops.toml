@@ -1,0 +1,441 @@
+# Dimension 3: 控制流与循环（IF/ELSIF/ELSE、CASE、LOOP/EXIT/CONTINUE、WHILE、数值 FOR/REVERSE、游标 FOR、标签循环、GOTO）
+# 共 16 条真实案例
+
+[[case]]
+id = "D3-01"
+title = "IF / ELSIF / ELSE 多分支路由"
+dimension = "D3"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/dw/program/04-pkg-orch.sql:L41-L85"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_grade(p_score IN INT) RETURN VARCHAR2 IS
+BEGIN
+  IF p_score >= 90 THEN
+    RETURN 'A';
+  ELSIF p_score >= 75 THEN
+    RETURN 'B';
+  ELSIF p_score >= 60 THEN
+    RETURN 'C';
+  ELSE
+    RETURN 'F';
+  END IF;
+END;
+"""]
+call_routine = "f_grade"
+call_args = ["78"]
+disposition = "PASS"
+expected_return = "B"
+
+[[case]]
+id = "D3-02"
+title = "简单 CASE expr WHEN ... ELSE ... END CASE"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L3176-L3193 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION case_simple(p_x INT) RETURN VARCHAR2 IS
+  a INT := 10;
+BEGIN
+  CASE p_x
+    WHEN 1 THEN RETURN 'one';
+    WHEN 2 THEN RETURN 'two';
+    WHEN a THEN RETURN 'ten';
+    ELSE RETURN 'other';
+  END CASE;
+END;
+"""]
+call_routine = "case_simple"
+call_args = ["10"]
+disposition = "PASS"
+expected_return = "ten"
+
+[[case]]
+id = "D3-03"
+title = "搜索型 CASE WHEN cond ... ELSE ... END CASE"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L3218-L3230 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION case_searched(p_x INT) RETURNS TEXT AS $$
+DECLARE
+  a INT := 10;
+BEGIN
+  CASE
+    WHEN p_x = 1 THEN
+      RETURN 'one';
+    WHEN p_x = a + 2 THEN
+      RETURN 'twelve';
+    ELSE
+      RETURN 'other';
+  END CASE;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "case_searched"
+call_args = ["12"]
+disposition = "PASS"
+expected_return = "twelve"
+
+# P0 SEMANTIC_MISMATCH（待修复）：无 ELSE 的 CASE 未命中应抛 CASE_NOT_FOUND，SpinDuck 静默落穿
+[[case]]
+id = "D3-04"
+title = "无 ELSE 的 CASE 未命中任何分支（openGauss 必抛 CASE_NOT_FOUND）"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L3176-L3215 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION case_no_else(p_x INT) RETURN VARCHAR2 IS
+  v VARCHAR2(20) := 'FALLTHROUGH';
+BEGIN
+  CASE p_x
+    WHEN 1 THEN v := 'one';
+    WHEN 2 THEN v := 'two';
+  END CASE;
+  RETURN v;
+END;
+"""]
+call_routine = "case_no_else"
+call_args = ["5"]
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "ERROR: case not found (SQLSTATE 20000)"
+actual_return = "FALLTHROUGH"
+note = "ir/stmt.rs 将 PL CASE 脱糖为 IF 链，缺省 ELSE 时未生成 Raise(CASE_NOT_FOUND)，静默落穿"
+
+# P0 SEMANTIC_MISMATCH（待修复）：CASE 多值 WHEN 3, 4, 8 THEN 被解析/编译静默跳过，返回 NULL
+[[case]]
+id = "D3-05"
+title = "CASE 多值列表 WHEN 3, 4, 8 THEN"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L3185-L3191 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION case_multival(p_x INT) RETURNS TEXT AS $$
+BEGIN
+  CASE p_x
+    WHEN 1 THEN RETURN 'one';
+    WHEN 3, 4, 8 THEN RETURN 'three_four_eight';
+    ELSE RETURN 'other';
+  END CASE;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "case_multival"
+call_args = ["4"]
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "return = 'three_four_eight'"
+actual_return = "NULL"
+note = "ogsql-parser 对逗号分隔多值 WHEN 子句有损解析，整条 CASE 语句未命中且连 ELSE 亦未执行，静默返回 NULL"
+
+[[case]]
+id = "D3-06"
+title = "基础 LOOP + EXIT WHEN 累加"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2293-L2298 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_loop_sum(p_n INT) RETURN INT IS
+  v_i INT := 0;
+  v_sum INT := 0;
+BEGIN
+  LOOP
+    v_i := v_i + 1;
+    v_sum := v_sum + v_i;
+    EXIT WHEN v_i >= p_n;
+  END LOOP;
+  RETURN v_sum;
+END;
+"""]
+call_routine = "f_loop_sum"
+call_args = ["10"]
+disposition = "PASS"
+expected_return = "55"
+
+[[case]]
+id = "D3-07"
+title = "LOOP + CONTINUE WHEN 跳过偶数求和"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2293-L2298 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_loop_continue RETURN INT IS
+  v_i INT := 0;
+  v_sum INT := 0;
+BEGIN
+  LOOP
+    v_i := v_i + 1;
+    EXIT WHEN v_i > 10;
+    CONTINUE WHEN v_i % 2 = 0;
+    v_sum := v_sum + v_i;
+  END LOOP;
+  RETURN v_sum;
+END;
+"""]
+call_routine = "f_loop_continue"
+call_args = []
+disposition = "PASS"
+expected_return = "25"
+
+[[case]]
+id = "D3-08"
+title = "WHILE 循环 + 带标签 CONTINUE the_loop WHEN"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2312-L2317 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_while_continue RETURN INT IS
+  v_i INT := 0;
+  v_sum INT := 0;
+BEGIN
+  <<the_loop>>
+  WHILE v_i < 10 LOOP
+    v_i := v_i + 1;
+    CONTINUE the_loop WHEN v_i % 2 = 0;
+    v_sum := v_sum + v_i;
+  END LOOP;
+  RETURN v_sum;
+END;
+"""]
+call_routine = "f_while_continue"
+call_args = []
+disposition = "PASS"
+expected_return = "25"
+
+[[case]]
+id = "D3-09"
+title = "数值 FOR i IN 1..n LOOP 及循环变量遮蔽外层同名变量"
+dimension = "D3"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/paper_set_oriented_probes/sql/routines/a5_aggify_iterative_for.sql:L1-L17"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_for_shadow(p_n INT) RETURN INT IS
+  i INT := 999;
+  v_sum INT := 0;
+BEGIN
+  FOR i IN 1..p_n LOOP
+    v_sum := v_sum + i;
+  END LOOP;
+  RETURN v_sum * 1000 + i;
+END;
+"""]
+call_routine = "f_for_shadow"
+call_args = ["5"]
+disposition = "PASS"
+expected_return = "15999"
+
+[[case]]
+id = "D3-10"
+title = "倒序数值循环 FOR i IN REVERSE 5..1 LOOP（ENG-0055）"
+dimension = "D3"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/nested_loops_procedure.sql:L1-L50"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_for_reverse RETURN VARCHAR2 IS
+  v_out VARCHAR2(50) := '';
+BEGIN
+  FOR i IN REVERSE 5..1 LOOP
+    v_out := v_out || i;
+  END LOOP;
+  RETURN v_out;
+END;
+"""]
+call_routine = "f_for_reverse"
+call_args = []
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0055"
+
+[[case]]
+id = "D3-11"
+title = "隐式查询游标 FOR rec IN SELECT ... LOOP + CONTINUE WHEN"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2329-L2332 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE conttesttbl(v INTEGER);",
+  "INSERT INTO conttesttbl VALUES (10), (20), (30), (40);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_for_query_cont RETURN INT IS
+  v_sum INT := 0;
+BEGIN
+  FOR r IN SELECT v FROM conttesttbl ORDER BY v LOOP
+    CONTINUE WHEN r.v <= 20;
+    v_sum := v_sum + r.v;
+  END LOOP;
+  RETURN v_sum;
+END;
+"""]
+call_routine = "f_for_query_cont"
+call_args = []
+disposition = "PASS"
+expected_return = "70"
+
+[[case]]
+id = "D3-12"
+title = "带标签嵌套循环内层 EXIT outer WHEN 直接跳出外层"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2301-L2309 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_labeled_exit RETURN INT IS
+  i INT := 0;
+  j INT := 0;
+  v_cnt INT := 0;
+BEGIN
+  <<outer_l>>
+  LOOP
+    i := i + 1;
+    j := 0;
+    LOOP
+      j := j + 1;
+      v_cnt := v_cnt + 1;
+      EXIT outer_l WHEN i = 2 AND j = 2;
+      EXIT WHEN j = 3;
+    END LOOP;
+  END LOOP;
+  RETURN v_cnt;
+END;
+"""]
+call_routine = "f_labeled_exit"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "ENGINE"
+expected_code = "ENG-0032"
+expected_msg_contains = "step budget exceeded"
+note = "内层 EXIT outer_l WHEN 跳转目标解析偏差导致死循环触发 ENG-0032"
+
+[[case]]
+id = "D3-13"
+title = "带标签嵌套循环内层 CONTINUE lbl WHEN 跳转外层"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2301-L2309 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_labeled_cont RETURN INT IS
+  v_i INT := 4;
+  v_sum INT := 0;
+BEGIN
+  <<lbl>>
+  LOOP
+    v_i := v_i - 1;
+    LOOP
+      v_sum := v_sum + v_i;
+      CONTINUE lbl WHEN v_i > 0;
+      EXIT lbl;
+    END LOOP;
+  END LOOP;
+  RETURN v_sum;
+END;
+"""]
+call_routine = "f_labeled_cont"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "ENGINE"
+expected_code = "ENG-0032"
+expected_msg_contains = "step budget exceeded"
+note = "内层 CONTINUE lbl / EXIT lbl 未正确跳出外层标签循环，触发 ENG-0032"
+
+[[case]]
+id = "D3-14"
+title = "前向 GOTO <<pos1>> 跳过中间赋值"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/goto.sql:L9-L41 (expected: goto.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION goto_base() RETURNS TEXT AS $$
+DECLARE
+  v0 INT := 0;
+  v1 INT := 0;
+  v2 INT := 0;
+BEGIN
+  GOTO pos1;
+  v0 := v0 + 1;
+  v0 := v0 + 1;
+  v1 := v1 + 10;
+<<pos1>>
+  v0 := v0 + 1;
+  v0 := v0 + 1;
+  v1 := v1 + 1000;
+  RETURN 'v0:' || v0 || ',v1:' || v1 || ',v2:' || v2;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "goto_base"
+call_args = []
+disposition = "PASS"
+expected_return = "v0:2,v1:1000,v2:0"
+
+[[case]]
+id = "D3-15"
+title = "LOOP 内 IF 命中后 GOTO 跳出循环至外层标签"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/goto.sql:L93-L125 (expected: goto.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION goto_loop_out() RETURNS TEXT AS $$
+DECLARE
+  v0 INT := 0;
+  v1 INT := 0;
+BEGIN
+  LOOP
+    EXIT WHEN v1 > 100;
+    v0 := v0 + 1;
+    v1 := v1 + 2;
+    IF v1 > 25 THEN
+      GOTO position1;
+    END IF;
+  END LOOP;
+<<position1>>
+  RETURN 'v0:' || v0 || ',v1:' || v1;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "goto_loop_out"
+call_args = []
+disposition = "PASS"
+expected_return = "v0:13,v1:26"
+
+[[case]]
+id = "D3-16"
+title = "循环外非法 EXIT 编译期显式拒绝（ENG-0023）"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2282-L2345 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_exit_outside IS
+BEGIN
+  EXIT;
+END;
+"""]
+call_routine = "p_exit_outside"
+call_args = []
+disposition = "REJECTED_EXPECTED"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0023"
+
+[[case]]
+id = "D3-17"
+title = "空区间数值 FOR i IN 5..1 LOOP 零次迭代边界"
+dimension = "D3"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L2320-L2344 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION f_for_empty_range RETURN INT IS
+  v_cnt INT := 0;
+BEGIN
+  FOR i IN 5..1 LOOP
+    v_cnt := v_cnt + 1;
+  END LOOP;
+  RETURN v_cnt;
+END;
+"""]
+call_routine = "f_for_empty_range"
+call_args = []
+disposition = "PASS"
+expected_return = "0"

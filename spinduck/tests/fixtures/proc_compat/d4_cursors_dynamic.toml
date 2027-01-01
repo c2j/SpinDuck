@@ -1,0 +1,516 @@
+# Dimension 4: 游标与动态 SQL（显式 CURSOR、OPEN/FETCH/CLOSE、%FOUND/%NOTFOUND/%ROWCOUNT/%ISOPEN、REF CURSOR/SYS_REFCURSOR、EXECUTE IMMEDIATE ... INTO ... USING、SQL%ROWCOUNT）
+# 共 16 条真实案例
+
+[[case]]
+id = "D4-01"
+title = "无参显式游标 OPEN/FETCH/CLOSE + %NOTFOUND + %ISOPEN"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_cursor_part1.sql:L22-L47 (expected: hw_cursor_part1.out)"
+setup_sql = [
+  "CREATE TABLE company(name VARCHAR, loc VARCHAR, no INTEGER);",
+  "INSERT INTO company VALUES ('apple','usa',8), ('baidu','china',10), ('sony','japan',9);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE test_cursor_1(o_cnt OUT INT, o_open_before OUT INT, o_open_after OUT INT) AS
+  company_name VARCHAR(100);
+  company_loc  VARCHAR(100);
+  company_no   INTEGER;
+  CURSOR c1_all IS
+    SELECT name, loc, no FROM company ORDER BY no;
+BEGIN
+  o_cnt := 0;
+  o_open_before := 0;
+  o_open_after := 0;
+  IF NOT c1_all%ISOPEN THEN
+    OPEN c1_all;
+  END IF;
+  IF c1_all%ISOPEN THEN
+    o_open_before := 1;
+  END IF;
+  LOOP
+    FETCH c1_all INTO company_name, company_loc, company_no;
+    EXIT WHEN c1_all%NOTFOUND;
+    o_cnt := o_cnt + 1;
+  END LOOP;
+  IF c1_all%ISOPEN THEN
+    CLOSE c1_all;
+  END IF;
+  IF NOT c1_all%ISOPEN THEN
+    o_open_after := 1;
+  END IF;
+END;
+"""]
+call_routine = "test_cursor_1"
+call_args = ["null", "null", "null"]
+disposition = "PASS"
+expected_outs = { o_cnt = "3", o_open_before = "1", o_open_after = "1" }
+
+[[case]]
+id = "D4-02"
+title = "显式游标 %FOUND 与 %ROWCOUNT 计数追踪"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_cursor_part1.sql:L82-L125 (expected: hw_cursor_part1.out)"
+setup_sql = [
+  "CREATE TABLE company2(name VARCHAR, no INTEGER);",
+  "INSERT INTO company2 VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE test_cursor_attrs(o_rows OUT INT, o_last_found OUT INT) AS
+  v_name VARCHAR(50);
+  v_no   INT;
+  CURSOR c1 IS SELECT name, no FROM company2 ORDER BY no;
+BEGIN
+  o_rows := 0;
+  o_last_found := 0;
+  OPEN c1;
+  FETCH c1 INTO v_name, v_no;
+  WHILE c1%FOUND LOOP
+    o_rows := c1%ROWCOUNT;
+    o_last_found := 1;
+    FETCH c1 INTO v_name, v_no;
+  END LOOP;
+  CLOSE c1;
+END;
+"""]
+call_routine = "test_cursor_attrs"
+call_args = ["null", "null"]
+disposition = "PASS"
+expected_outs = { o_rows = "4", o_last_found = "1" }
+
+[[case]]
+id = "D4-03"
+title = "带参显式游标 CURSOR c(no_1 INT, no_2 INT) + OPEN c(5, 10)"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_cursor_part1.sql:L52-L77 (expected: hw_cursor_part1.out)"
+setup_sql = [
+  "CREATE TABLE company3(name VARCHAR, no INTEGER);",
+  "INSERT INTO company3 VALUES ('a', 3), ('b', 5), ('c', 8), ('d', 12);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE test_cursor_2(o_cnt OUT INT) AS
+  v_name VARCHAR(50);
+  v_no   INT;
+  CURSOR c2_range(no_1 INTEGER, no_2 INTEGER) IS
+    SELECT name, no FROM company3 WHERE no >= no_1 AND no <= no_2 ORDER BY no;
+BEGIN
+  o_cnt := 0;
+  OPEN c2_range(5, 10);
+  LOOP
+    FETCH c2_range INTO v_name, v_no;
+    EXIT WHEN c2_range%NOTFOUND;
+    o_cnt := o_cnt + 1;
+  END LOOP;
+  CLOSE c2_range;
+END;
+"""]
+call_routine = "test_cursor_2"
+call_args = ["null"]
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0048"
+expected_msg_contains = "unsupported cursor reference"
+
+[[case]]
+id = "D4-04"
+title = "FOR rec IN 显式无参游标 LOOP"
+dimension = "D4"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/nested_loops_procedure.sql:L16-L26"
+setup_sql = [
+  "CREATE TABLE departments(department_id INTEGER, department_name VARCHAR);",
+  "INSERT INTO departments VALUES (10, 'Sales'), (20, 'Eng');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_for_explicit_cur RETURN INT IS
+  v_cnt INT := 0;
+  CURSOR c_departments IS
+    SELECT department_id, department_name FROM departments ORDER BY department_id;
+BEGIN
+  FOR r IN c_departments LOOP
+    v_cnt := v_cnt + r.department_id;
+  END LOOP;
+  RETURN v_cnt;
+END;
+"""]
+call_routine = "f_for_explicit_cur"
+call_args = []
+disposition = "PASS"
+expected_return = "30"
+
+[[case]]
+id = "D4-05"
+title = "FOR rec IN 带参显式游标(arg) LOOP（ENG-0059）"
+dimension = "D4"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/nested_loops_procedure.sql:L28-L35"
+setup_sql = [
+  "CREATE TABLE employees(employee_id INTEGER, department_id INTEGER, salary INTEGER);",
+  "INSERT INTO employees VALUES (1, 10, 100), (2, 10, 200), (3, 20, 300);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_for_param_cur(p_dept INT) RETURN INT IS
+  v_sum INT := 0;
+  CURSOR c_emp(p_dept_id NUMBER) IS
+    SELECT employee_id, salary FROM employees WHERE department_id = p_dept_id;
+BEGIN
+  FOR r IN c_emp(p_dept) LOOP
+    v_sum := v_sum + r.salary;
+  END LOOP;
+  RETURN v_sum;
+END;
+"""]
+call_routine = "f_for_param_cur"
+call_args = ["10"]
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0059"
+
+[[case]]
+id = "D4-06"
+title = "SYS_REFCURSOR 动态字符串变量 OPEN c1 FOR v_sql + FETCH"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_cursor_part3.sql:L280-L298 (expected: hw_cursor_part3.out)"
+setup_sql = [
+  "CREATE TABLE cur_tbl(a INTEGER, b VARCHAR);",
+  "INSERT INTO cur_tbl VALUES (1, 'x'), (2, 'y');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_sys_refcursor_dyn RETURN VARCHAR2 IS
+  c1 SYS_REFCURSOR;
+  v_sql VARCHAR2(200) := 'SELECT a, b FROM cur_tbl ORDER BY a';
+  v_a INT;
+  v_b VARCHAR2(20);
+  v_res VARCHAR2(100) := '';
+BEGIN
+  OPEN c1 FOR v_sql;
+  LOOP
+    FETCH c1 INTO v_a, v_b;
+    EXIT WHEN c1%NOTFOUND;
+    v_res := v_res || v_a || ':' || v_b || ';';
+  END LOOP;
+  CLOSE c1;
+  RETURN v_res;
+END;
+"""]
+call_routine = "f_sys_refcursor_dyn"
+call_args = []
+disposition = "PASS"
+expected_return = "1:x;2:y;"
+
+[[case]]
+id = "D4-07"
+title = "REF CURSOR 静态查询 OPEN appinfo FOR SELECT ..."
+dimension = "D4"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/package_body.sql:L3-L7"
+setup_sql = [
+  "CREATE TABLE app_info(appname_en VARCHAR, version VARCHAR);",
+  "INSERT INTO app_info VALUES ('demo', '1.0');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_refcur_static RETURN VARCHAR2 IS
+  c1 SYS_REFCURSOR;
+  v_name VARCHAR2(50);
+  v_ver  VARCHAR2(20);
+BEGIN
+  OPEN c1 FOR SELECT appname_en, version FROM app_info;
+  FETCH c1 INTO v_name, v_ver;
+  CLOSE c1;
+  RETURN v_name || ':' || v_ver;
+END;
+"""]
+call_routine = "f_refcur_static"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0122"
+expected_msg_contains = "undefined variable"
+note = "ir/stmt.rs 把 PlOpenKind::ForQuery 的 SQL 文本错当 PlVariable 查找变量，运行期报 BIZ-0122"
+
+[[case]]
+id = "D4-08"
+title = "OPEN ref_cur FOR 'SELECT ...' USING param 动态绑定游标"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_cursor_part3.sql:L1-L50 (expected: hw_cursor_part3.out)"
+setup_sql = [
+  "CREATE TABLE cur_u(id INTEGER, name VARCHAR);",
+  "INSERT INTO cur_u VALUES (1, 'one'), (2, 'two');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION f_open_for_using(p_id INT) RETURN VARCHAR2 IS
+  c1 SYS_REFCURSOR;
+  v_name VARCHAR2(50);
+BEGIN
+  OPEN c1 FOR 'SELECT name FROM cur_u WHERE id = :1' USING p_id;
+  FETCH c1 INTO v_name;
+  CLOSE c1;
+  RETURN v_name;
+END;
+"""]
+call_routine = "f_open_for_using"
+call_args = ["2"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0122"
+expected_msg_contains = "undefined variable"
+note = "ogsql-parser 将 OPEN FOR '...' USING 归入 ForQuery 文本而非 ForUsing，运行期按变量名查找报 BIZ-0122"
+
+[[case]]
+id = "D4-09"
+title = "FETCH c BULK COLLECT INTO 集合（ENG-0052）"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/forall_save_exceptions.sql:L1-L60 (expected: forall_save_exceptions.out)"
+setup_sql = [
+  "CREATE TABLE t_bulk(id INTEGER);",
+  "INSERT INTO t_bulk VALUES (1), (2);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_bulk_collect IS
+  v_ids INT;
+  CURSOR c IS SELECT id FROM t_bulk;
+BEGIN
+  OPEN c;
+  FETCH c BULK COLLECT INTO v_ids;
+  CLOSE c;
+END;
+"""]
+call_routine = "p_bulk_collect"
+call_args = []
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0052"
+
+[[case]]
+id = "D4-10"
+title = "EXECUTE IMMEDIATE v_sql INTO v_var 动态标量查询"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_dynamic_sql.sql:L18-L30 (expected: hw_dynamic_sql.out)"
+setup_sql = [
+  "CREATE TABLE dy_tbl(id INTEGER, name VARCHAR);",
+  "INSERT INTO dy_tbl VALUES (1, 'leon'), (2, 'mary');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION sp_testsp1() RETURNS VARCHAR2 AS $$
+DECLARE
+  mychar  VARCHAR2(20);
+  psv_sql VARCHAR2(200);
+BEGIN
+  psv_sql := 'SELECT name FROM dy_tbl WHERE id = 1';
+  EXECUTE IMMEDIATE psv_sql INTO mychar;
+  RETURN mychar;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "sp_testsp1"
+call_args = []
+disposition = "PASS"
+expected_return = "leon"
+
+[[case]]
+id = "D4-11"
+title = "EXECUTE IMMEDIATE 动态 INSERT 字符串拼接执行"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/autonomous_transaction.sql:L88-L99 (expected: autonomous_transaction.out)"
+setup_sql = [
+  "CREATE TABLE dy_ins(a INTEGER);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_dyn_ins IS
+BEGIN
+  FOR i IN 0..4 LOOP
+    IF i % 2 = 0 THEN
+      EXECUTE IMMEDIATE 'INSERT INTO dy_ins VALUES (' || i || ')';
+    END IF;
+  END LOOP;
+END;
+"""]
+call_routine = "p_dyn_ins"
+call_args = []
+disposition = "PASS"
+verify_sql = "SELECT a FROM dy_ins ORDER BY a"
+expected_rows = "0\n2\n4"
+
+[[case]]
+id = "D4-12"
+title = "EXECUTE IMMEDIATE ... INTO ... USING IN 变量（ENG-0058）"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_dynamic_sql.sql:L60-L72 (expected: hw_dynamic_sql.out)"
+setup_sql = [
+  "CREATE TABLE dy_u1(id INTEGER, name VARCHAR);",
+  "INSERT INTO dy_u1 VALUES (1, 'leon');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION sp_testsp3() RETURNS VARCHAR2 AS $$
+DECLARE
+  myint   INTEGER := 1;
+  mychar  VARCHAR2(20);
+  psv_sql VARCHAR2(200);
+BEGIN
+  psv_sql := 'SELECT name FROM dy_u1 WHERE id = :a';
+  EXECUTE IMMEDIATE psv_sql INTO mychar USING IN myint;
+  RETURN mychar;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "sp_testsp3"
+call_args = []
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0058"
+
+[[case]]
+id = "D4-13"
+title = "EXECUTE IMMEDIATE UPDATE ... USING IN 参数（ENG-0058）"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_dynamic_sql.sql:L77-L89 (expected: hw_dynamic_sql.out)"
+setup_sql = [
+  "CREATE TABLE dy_u2(id INTEGER, tele VARCHAR);",
+  "INSERT INTO dy_u2 VALUES (1, '111');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION sp_testsp4() RETURNS VARCHAR2 AS $$
+DECLARE
+  mychar  VARCHAR2(20) := 'MMM';
+  pv_tele VARCHAR2(20);
+BEGIN
+  EXECUTE IMMEDIATE 'UPDATE dy_u2 SET tele = :a WHERE id = 1' USING IN mychar;
+  SELECT tele INTO pv_tele FROM dy_u2 WHERE id = 1;
+  RETURN pv_tele;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "sp_testsp4"
+call_args = []
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0058"
+
+# P0 SEMANTIC_MISMATCH（待修复）：SQL%ROWCOUNT 未在 DML 后更新，静默返回 0
+[[case]]
+id = "D4-14"
+title = "隐式游标 SQL%ROWCOUNT 统计 UPDATE/DELETE 影响行数"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_cursor_part2.sql:L44-L93 (expected: hw_cursor_part2.out)"
+setup_sql = [
+  "CREATE TABLE rc_t(v1 INTEGER, v2 VARCHAR);",
+  "INSERT INTO rc_t VALUES (1, 'a'), (2, 'b'), (3, 'c');",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE sp_sql_rowcount(o_upd OUT INT, o_del OUT INT) AS
+BEGIN
+  UPDATE rc_t SET v2 = 'x' WHERE v1 >= 2;
+  o_upd := SQL%ROWCOUNT;
+  DELETE FROM rc_t WHERE v1 = 1;
+  o_del := SQL%ROWCOUNT;
+END;
+"""]
+call_routine = "sp_sql_rowcount"
+call_args = ["null", "null"]
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "outs = { o_upd = 2, o_del = 1 }"
+actual_outs = { o_upd = "0", o_del = "0" }
+note = "SqlExec 未把 rows_affected 写回隐式游标 SQL，SQL%ROWCOUNT 静默返回 0"
+
+# P0 SEMANTIC_MISMATCH（待修复）：SQL%FOUND / SQL%NOTFOUND 在 DML 后均未生效，静默全假
+[[case]]
+id = "D4-15"
+title = "隐式游标 SQL%FOUND 与 SQL%NOTFOUND 判定"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_cursor_part2.sql:L44-L68 (expected: hw_cursor_part2.out)"
+setup_sql = [
+  "CREATE TABLE rc_f(v1 INTEGER);",
+  "INSERT INTO rc_f VALUES (1), (2);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE sp_sql_found(o_miss OUT INT, o_hit OUT INT) AS
+BEGIN
+  o_miss := 0;
+  o_hit := 0;
+  UPDATE rc_f SET v1 = v1 + 100 WHERE v1 > 1000;
+  IF SQL%NOTFOUND THEN
+    o_miss := 1;
+  END IF;
+  UPDATE rc_f SET v1 = v1 + 100 WHERE v1 < 1000;
+  IF SQL%FOUND THEN
+    o_hit := 1;
+  END IF;
+END;
+"""]
+call_routine = "sp_sql_found"
+call_args = ["null", "null"]
+disposition = "SEMANTIC_MISMATCH"
+known_semantic_mismatch = true
+oracle_expected = "outs = { o_miss = 1, o_hit = 1 }"
+actual_outs = { o_miss = "0", o_hit = "0" }
+note = "隐式游标 SQL 未记录 DML 命中状态，SQL%NOTFOUND 与 SQL%FOUND 均未触发分支"
+
+[[case]]
+id = "D4-16"
+title = "codeweb 回归：EXECUTE IMMEDIATE 二元拼接表名 UPDATE"
+dimension = "D4"
+source_group = "local_gauss"
+source_ref = "c2j/codeweb@1e6ece9:tests/regress/execute_immediate_expr/cases/ei_binary_concat.sql:L12-L18"
+setup_sql = [
+  "CREATE TABLE t_orders(id INTEGER, status VARCHAR);",
+  "INSERT INTO t_orders VALUES (1, 'NEW'), (2, 'NEW');",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE test_ei_binary_concat AS $$
+DECLARE
+  tab_name VARCHAR2(100) := 't_orders';
+BEGIN
+  EXECUTE IMMEDIATE 'UPDATE ' || tab_name || ' SET status = ''DONE''';
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "test_ei_binary_concat"
+call_args = []
+disposition = "PASS"
+verify_sql = "SELECT id, status FROM t_orders ORDER BY id"
+expected_rows = "1|DONE\n2|DONE"
+
+[[case]]
+id = "D4-17"
+title = "PL/pgSQL 魔术变量 FOUND 在 INSERT 后判定"
+dimension = "D4"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L1456-L1495 (expected: plpgsql.out)"
+setup_sql = [
+  "CREATE TABLE found_tbl(a INTEGER);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_magic_found IS
+BEGIN
+  INSERT INTO found_tbl VALUES (1);
+  IF FOUND THEN
+    INSERT INTO found_tbl VALUES (2);
+  END IF;
+END;
+"""]
+call_routine = "p_magic_found"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0122"
+expected_msg_contains = "undefined variable found"

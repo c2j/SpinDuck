@@ -1,0 +1,581 @@
+# Dimension 7: 包、嵌套调用与业务批处理模式（PACKAGE/PACKAGE BODY、跨过程调用、递归、临时表、本机真实金融/业务批处理游标循环存过）
+# 共 16 条真实案例
+
+[[case]]
+id = "D7-01"
+title = "PACKAGE + PACKAGE BODY 封装多过程并支持跨包调用"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/codeweb@1e6ece9:tests/regress/mark/cases/case07_mixed_package/schema.sql:L14-L45"
+setup_sql = [
+  "CREATE TABLE orders(id INTEGER, amount DECIMAL(10,2), region VARCHAR);",
+  "INSERT INTO orders VALUES (1, 100.00, 'EAST'), (2, 200.00, 'WEST');",
+]
+routines = ["""
+CREATE OR REPLACE PACKAGE pkg_order AS
+  PROCEDURE process_order(order_id INT);
+END pkg_order;
+""", """
+CREATE OR REPLACE PACKAGE BODY pkg_order AS
+  PROCEDURE process_order(order_id INT) AS
+  BEGIN
+    UPDATE orders SET amount = amount * 1.1 WHERE id = order_id;
+  END;
+END pkg_order;
+""", """
+CREATE OR REPLACE PACKAGE BODY pkg_report AS
+  PROCEDURE run_order(p_id INT) AS
+  BEGIN
+    pkg_order.process_order(p_id);
+  END;
+END pkg_report;
+"""]
+call_routine = "pkg_report.run_order"
+call_args = ["1"]
+disposition = "PASS"
+verify_sql = "SELECT id, amount FROM orders ORDER BY id"
+expected_rows = "1|110\n2|200"
+
+[[case]]
+id = "D7-02"
+title = "PACKAGE BODY 同包内省略包名前缀直接互调（verify -> take）"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/dw/program/08-pkg-disclose.sql:L24-L75"
+setup_sql = [
+  "CREATE TABLE fp_log(period VARCHAR, tag VARCHAR);",
+]
+routines = ["""
+CREATE OR REPLACE PACKAGE BODY pkg_disclose_mini IS
+  PROCEDURE take_fp(p_period VARCHAR2) IS
+  BEGIN
+    INSERT INTO fp_log VALUES (p_period, 'TAKEN');
+  END;
+  FUNCTION verify_fp(p_period VARCHAR2) RETURN INTEGER IS
+    v_cnt INT;
+  BEGIN
+    take_fp(p_period);
+    SELECT COUNT(*) INTO v_cnt FROM fp_log WHERE period = p_period;
+    RETURN v_cnt;
+  END;
+END pkg_disclose_mini;
+"""]
+call_routine = "pkg_disclose_mini.verify_fp"
+call_args = ["'2025-07'"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0150"
+expected_msg_contains = "take_fp not registered"
+note = "包体按 pkg.name 注册，但同包内裸调用未自动补齐当前包名前缀，报 BIZ-0150"
+
+[[case]]
+id = "D7-03"
+title = "PACKAGE 包级全局变量读写（pck2.ve）"
+dimension = "D7"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_package_variable.sql:L27-L53 (expected: hw_package_variable.out)"
+routines = ["""
+CREATE OR REPLACE PACKAGE pck_var IS
+  ve INT := 0;
+  FUNCTION inc_and_get RETURN INT;
+END pck_var;
+""", """
+CREATE OR REPLACE PACKAGE BODY pck_var IS
+  FUNCTION inc_and_get RETURN INT AS
+  BEGIN
+    pck_var.ve := 6;
+    pck_var.ve := pck_var.ve + 1;
+    RETURN pck_var.ve;
+  END;
+END pck_var;
+"""]
+call_routine = "pck_var.inc_and_get"
+call_args = []
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "BUSINESS"
+expected_code = "BIZ-0122"
+expected_msg_contains = "undefined record variable pck_var"
+
+[[case]]
+id = "D7-04"
+title = "Schema 限定包名（dw.pkg_etl_mini.new_run_id）调用"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/dw/program/00-pkg-etl-core.sql:L8-L35"
+routines = ["""
+CREATE OR REPLACE PACKAGE BODY dw.pkg_etl_mini IS
+  FUNCTION new_run_id(p_prefix VARCHAR2) RETURN VARCHAR2 IS
+  BEGIN
+    RETURN p_prefix || '_20250715';
+  END;
+END pkg_etl_mini;
+"""]
+call_routine = "dw.pkg_etl_mini.new_run_id"
+call_args = ["'DAILY'"]
+disposition = "PASS"
+expected_return = "DAILY_20250715"
+
+[[case]]
+id = "D7-05"
+title = "三层跨过程调用链 + OUT 参数逐级回传"
+dimension = "D7"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_procedure.sql:L253-L273 (expected: hw_procedure.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_leaf(p_in IN INT, p_out OUT INT) IS
+BEGIN
+  p_out := p_in * 3;
+END;
+""", """
+CREATE OR REPLACE PROCEDURE p_mid(p_in IN INT, p_out OUT INT) IS
+  v_tmp INT;
+BEGIN
+  p_leaf(p_in + 1, v_tmp);
+  p_out := v_tmp + 2;
+END;
+""", """
+CREATE OR REPLACE PROCEDURE p_top(p_in IN INT, p_out OUT INT) IS
+BEGIN
+  p_mid(p_in, p_out);
+END;
+"""]
+call_routine = "p_top"
+call_args = ["4", "null"]
+disposition = "PASS"
+expected_outs = { p_out = "17" }
+
+[[case]]
+id = "D7-06"
+title = "SQL INSERT 上下文下沉调用用户自定义函数 fnc_fee"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/case_split_agg/sql/routines/routine.sql:L3-L31"
+setup_sql = [
+  "CREATE TABLE t_fee_out(id INTEGER, fee DECIMAL(18,2));",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION fnc_fee(p_amt IN NUMERIC) RETURN NUMERIC IS
+BEGIN
+  RETURN ROUND(p_amt * 0.0008, 2);
+END;
+""", """
+CREATE OR REPLACE PROCEDURE p_call_fee_in_sql(p_amt IN NUMERIC) IS
+BEGIN
+  INSERT INTO t_fee_out(id, fee) VALUES (1, fnc_fee(p_amt));
+END;
+"""]
+call_routine = "p_call_fee_in_sql"
+call_args = ["10000"]
+disposition = "PASS"
+verify_sql = "SELECT id, fee FROM t_fee_out"
+expected_rows = "1|8"
+
+[[case]]
+id = "D7-07"
+title = "递归函数（openGauss 官方 recursion_test，纯 PL 递归调用）"
+dimension = "D7"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/plpgsql.sql:L1440-L1451 (expected: plpgsql.out)"
+routines = ["""
+CREATE OR REPLACE FUNCTION recursion_test(a INT, b INT) RETURNS TEXT AS $$
+DECLARE
+  rslt TEXT;
+BEGIN
+  IF a <= 0 THEN
+    rslt := '' || b;
+  ELSE
+    rslt := a || ',' || recursion_test(a - 1, b);
+  END IF;
+  RETURN rslt;
+END;
+$$ LANGUAGE plpgsql;
+"""]
+call_routine = "recursion_test"
+call_args = ["4", "3"]
+disposition = "PASS"
+expected_return = "4,3,2,1,3"
+
+[[case]]
+id = "D7-08"
+title = "过程 DECLARE 段内声明并调用局部嵌套子函数"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/SP-Complexity-Evaluator@773fa5f:sql_samples/gauss/custom_functions_procedure.sql:L28-L55"
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_nested_subfn(p_amt IN NUMBER, p_res OUT NUMBER) AS
+  FUNCTION calc_disc(p_x IN NUMBER) RETURN NUMBER IS
+  BEGIN
+    RETURN p_x * 0.1;
+  END;
+BEGIN
+  p_res := calc_disc(p_amt);
+END;
+"""]
+call_routine = "p_nested_subfn"
+call_args = ["200", "null"]
+disposition = "RUNTIME_ERROR"
+expected_stage = "call"
+expected_domain = "KERNEL"
+expected_code = "KERNEL-0010"
+expected_msg_contains = "calc_disc does not exist"
+
+[[case]]
+id = "D7-09"
+title = "过程内 CREATE TEMP TABLE 中间暂存表 + 汇总写目标表"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/paper_set_oriented_probes/sql/routines/a6_aggify_stage_table.sql:L7-L31"
+setup_sql = [
+  "CREATE TABLE part(p_partkey INTEGER);",
+  "INSERT INTO part VALUES (2), (4);",
+  "CREATE TABLE result_from_tmp(k INTEGER, v10 DECIMAL(10,2));",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_local_temp_stage IS
+  v_k INTEGER;
+  CURSOR c IS SELECT p_partkey FROM part ORDER BY p_partkey;
+BEGIN
+  CREATE TEMP TABLE stage_tmp(k INTEGER, v DECIMAL(10,2));
+  OPEN c;
+  LOOP
+    FETCH c INTO v_k;
+    EXIT WHEN c%NOTFOUND;
+    INSERT INTO stage_tmp(k, v) VALUES (v_k, v_k * 1.5);
+  END LOOP;
+  CLOSE c;
+  INSERT INTO result_from_tmp(k, v10)
+  SELECT k, SUM(v) FROM stage_tmp GROUP BY k;
+END;
+"""]
+call_routine = "p_local_temp_stage"
+call_args = []
+disposition = "PASS"
+verify_sql = "SELECT k, v10 FROM result_from_tmp ORDER BY k"
+expected_rows = "2|3\n4|6"
+
+[[case]]
+id = "D7-10"
+title = "CREATE GLOBAL TEMP TABLE ... ON COMMIT DELETE ROWS（openGauss GTT，ENG-0043）"
+dimension = "D7"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/gtt_function.sql:L9-L21 (expected: gtt_function.out)"
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_gtt_on_commit(o_cnt OUT INT) IS
+BEGIN
+  CREATE GLOBAL TEMP TABLE gtt_local(n INT) ON COMMIT DELETE ROWS;
+  INSERT INTO gtt_local VALUES (9);
+  COMMIT;
+  SELECT COUNT(*) INTO o_cnt FROM gtt_local;
+END;
+"""]
+call_routine = "p_gtt_on_commit"
+call_args = ["null"]
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0043"
+expected_msg_contains = "CREATE TABLE with constraints/partition/like/inherits/options"
+
+[[case]]
+id = "D7-11"
+title = "真实金融清算批处理：游标聚合 + 函数下沉（case_split_agg，核对 Off==Strict==BatchAtomic）"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/case_split_agg/sql/routines/routine.sql:L3-L37"
+check_batch_atomic = true
+setup_sql = [
+  "CREATE TABLE mid_yjqs_detail(bcrq VARCHAR, cjbz VARCHAR, fund_code VARCHAR, scdm VARCHAR, cjsl DECIMAL(19,4), cjjg DECIMAL(19,4));",
+  "INSERT INTO mid_yjqs_detail VALUES ('20250715','Y','F01','SH',100,10.0), ('20250715','Y','F01','SH',50,20.0), ('20250715','N','F01','SH',999,1.0), ('20250715','Y','F02','SZ',200,5.0);",
+  "CREATE TABLE dat_inst_fund_cjqs(bcrq VARCHAR, fund_code VARCHAR, scdm VARCHAR, cjsl DECIMAL(19,4), cjje DECIMAL(19,2), fee DECIMAL(19,2));",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION fnc_fee(p_amt IN NUMERIC) RETURN NUMERIC IS
+BEGIN
+  RETURN ROUND(p_amt * 0.0008, 2);
+END;
+""", """
+CREATE OR REPLACE PROCEDURE prc_agg_fund(p_i_bcrq IN VARCHAR) IS
+  v_fund VARCHAR(10);
+  v_scdm VARCHAR(10);
+  v_sl   NUMERIC(19,4);
+  v_je   NUMERIC(19,2);
+  v_n    NUMBER := 0;
+  CURSOR c_data IS
+    SELECT fund_code, scdm, SUM(cjsl) AS sl, SUM(cjsl * cjjg) AS je
+      FROM mid_yjqs_detail
+     WHERE bcrq = p_i_bcrq AND cjbz = 'Y'
+     GROUP BY fund_code, scdm
+     ORDER BY fund_code, scdm;
+BEGIN
+  DELETE FROM dat_inst_fund_cjqs WHERE bcrq = p_i_bcrq;
+  OPEN c_data;
+  LOOP
+    FETCH c_data INTO v_fund, v_scdm, v_sl, v_je;
+    EXIT WHEN c_data%NOTFOUND;
+    INSERT INTO dat_inst_fund_cjqs(bcrq, fund_code, scdm, cjsl, cjje, fee)
+    VALUES (p_i_bcrq, v_fund, v_scdm, v_sl, ROUND(v_je, 2), fnc_fee(v_je));
+    v_n := v_n + 1;
+  END LOOP;
+  CLOSE c_data;
+EXCEPTION
+  WHEN OTHERS THEN
+    INSERT INTO dat_inst_fund_cjqs(bcrq, fund_code, scdm, cjsl, cjje, fee)
+    VALUES (p_i_bcrq, 'ERR', 'ERR', 0, 0, 0);
+END;
+"""]
+call_routine = "prc_agg_fund"
+call_args = ["'20250715'"]
+disposition = "PASS"
+verify_sql = "SELECT fund_code, scdm, cjsl, cjje, fee FROM dat_inst_fund_cjqs ORDER BY fund_code"
+expected_rows = "F01|SH|150|2000|1.6\nF02|SZ|200|1000|0.8"
+
+[[case]]
+id = "D7-12"
+title = "真实金融最低费率查询函数（case_corpus_min_tax：SUBSTR+||+%TYPE+ROWNUM+NVL）"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/case_corpus_min_tax/sql/routines/routine.sql:L1-L32"
+setup_sql = [
+  "CREATE TABLE par_sys_marketrate(market_code VARCHAR, par_code VARCHAR, stock_kind VARCHAR, inure_begin_date VARCHAR, inure_end_date VARCHAR, min_tax DECIMAL(18,4));",
+  "INSERT INTO par_sys_marketrate VALUES ('SH','TAX','0000','20250101','20251231',1.0), ('SH','TAX','1100','20250101','20251231',5.0);",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION FNC_COM_GET_MIN_TAX(
+  p_i_market_code IN VARCHAR2,
+  p_i_par_code    IN VARCHAR2,
+  p_i_stock_kind  IN VARCHAR2,
+  p_i_work_date   IN VARCHAR2,
+  p_i_gddm        IN VARCHAR2 DEFAULT NULL,
+  p_i_sub_gddm    IN VARCHAR2 DEFAULT NULL
+) RETURN NUMBER IS
+  RESULT           par_sys_marketrate.min_tax%TYPE := 0;
+  v_all_stock_kind par_sys_marketrate.stock_kind%TYPE;
+BEGIN
+  v_all_stock_kind := substr(p_i_stock_kind, 1, 2) || '00';
+  BEGIN
+    SELECT min_tax
+      INTO RESULT
+      FROM (SELECT min_tax
+              FROM par_sys_marketrate
+             WHERE market_code = p_i_market_code
+               AND par_code = p_i_par_code
+               AND (stock_kind = p_i_stock_kind OR
+                    stock_kind = v_all_stock_kind OR
+                    stock_kind = '0000')
+               AND p_i_work_date BETWEEN inure_begin_date AND inure_end_date
+             ORDER BY stock_kind DESC)
+     WHERE rownum = 1;
+  EXCEPTION
+    WHEN OTHERS THEN
+      RESULT := 0;
+  END;
+  RETURN nvl(RESULT, 0);
+END;
+"""]
+call_routine = "FNC_COM_GET_MIN_TAX"
+call_args = ["'SH'", "'TAX'", "'1102'", "'20250715'"]
+disposition = "PASS"
+expected_return = "5"
+
+[[case]]
+id = "D7-13"
+title = "真实金融证券大类查表函数（case_corpus_stock_kind：未命中走 EXCEPTION 兜底 AAAA）"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/case_corpus_stock_kind/sql/routines/routine.sql:L1-L25"
+setup_sql = [
+  "CREATE TABLE dic_stock_kind_sub(begin_code VARCHAR, end_code VARCHAR, market_code VARCHAR, stock_kind VARCHAR);",
+  "INSERT INTO dic_stock_kind_sub VALUES ('600000','609999','SH','1101');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION FNC_GET_STOCK_KIND(
+  p_i_stock_code  IN VARCHAR2,
+  p_i_date        IN VARCHAR2,
+  p_i_market_code IN VARCHAR2
+) RETURN VARCHAR2 IS
+  stock_kind par_sys_stock.stock_kind%TYPE;
+BEGIN
+  BEGIN
+    SELECT t.stock_kind
+      INTO stock_kind
+      FROM dic_stock_kind_sub t
+     WHERE p_i_stock_code BETWEEN t.begin_code AND t.end_code
+       AND t.market_code = p_i_market_code
+       AND rownum = 1;
+  EXCEPTION
+    WHEN OTHERS THEN
+      stock_kind := 'AAAA';
+  END;
+  RETURN stock_kind;
+END;
+"""]
+call_routine = "FNC_GET_STOCK_KIND"
+call_args = ["'999999'", "'20250715'", "'SH'"]
+disposition = "PASS"
+expected_return = "AAAA"
+
+[[case]]
+id = "D7-14"
+title = "ogagila 数仓幂等维表构建模式（DELETE + INSERT SELECT + LEFT JOIN + COALESCE）"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/dw/program/01-pkg-dim.sql:L91-L115"
+setup_sql = [
+  "CREATE TABLE staff(staff_id INTEGER, first_name VARCHAR, last_name VARCHAR);",
+  "CREATE TABLE payment(staff_id INTEGER, amount DECIMAL(10,2));",
+  "CREATE TABLE dim_staff(staff_id INTEGER, full_name VARCHAR, pay_cnt INTEGER, run_id VARCHAR);",
+  "INSERT INTO staff VALUES (1, 'Mike', 'Hillyer'), (2, 'Jon', 'Stephens');",
+  "INSERT INTO payment VALUES (1, 5.0), (1, 7.0);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE build_dim_staff_mini(p_run_id VARCHAR2, o_status OUT VARCHAR2) IS
+BEGIN
+  DELETE FROM dim_staff;
+  INSERT INTO dim_staff(staff_id, full_name, pay_cnt, run_id)
+  SELECT st.staff_id,
+         st.first_name || ' ' || st.last_name,
+         COALESCE(pp.pay_cnt, 0),
+         p_run_id
+    FROM staff st
+    LEFT JOIN (SELECT staff_id, COUNT(*) AS pay_cnt FROM payment GROUP BY staff_id) pp
+      ON pp.staff_id = st.staff_id;
+  o_status := 'OK';
+END;
+"""]
+call_routine = "build_dim_staff_mini"
+call_args = ["'RUN_01'", "null"]
+disposition = "PASS"
+expected_outs = { o_status = "OK" }
+verify_sql = "SELECT staff_id, full_name, pay_cnt, run_id FROM dim_staff ORDER BY staff_id"
+expected_rows = "1|Mike Hillyer|2|RUN_01\n2|Jon Stephens|0|RUN_01"
+
+[[case]]
+id = "D7-15"
+title = "集合化经典金融游标批处理 + 维表查表 miss_out（Off==Strict==BatchAtomic）"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/SpinDuck@4fe4ce3:golden/paper_set_oriented_probes/sql/routines/t0_canonical.sql:L1-L60"
+check_batch_atomic = true
+setup_sql = [
+  "CREATE TABLE src_deal(id INTEGER, code VARCHAR, qty INTEGER);",
+  "CREATE TABLE dim_rate(code VARCHAR, rate DECIMAL(10,4));",
+  "CREATE TABLE dst_out(id INTEGER, fee DECIMAL(10,4));",
+  "INSERT INTO src_deal VALUES (1, 'S1', 100), (2, 'MISS', 50), (3, 'S2', 200);",
+  "INSERT INTO dim_rate VALUES ('S1', 0.01), ('S2', 0.02);",
+]
+routines = ["""
+CREATE OR REPLACE PROCEDURE p_batch_lookup(p_o_msg OUT VARCHAR2) IS
+  v_id   INT;
+  v_code VARCHAR2(20);
+  v_qty  INT;
+  v_rate NUMBER;
+  CURSOR c IS SELECT id, code, qty FROM src_deal ORDER BY id;
+BEGIN
+  p_o_msg := 'OK';
+  OPEN c;
+  LOOP
+    FETCH c INTO v_id, v_code, v_qty;
+    EXIT WHEN c%NOTFOUND;
+    BEGIN
+      SELECT rate INTO v_rate FROM dim_rate WHERE code = v_code;
+      INSERT INTO dst_out(id, fee) VALUES (v_id, v_qty * v_rate);
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        p_o_msg := 'MISS:' || v_code;
+    END;
+  END LOOP;
+  CLOSE c;
+END;
+"""]
+call_routine = "p_batch_lookup"
+call_args = ["null"]
+disposition = "PASS"
+expected_outs = { p_o_msg = "MISS:MISS" }
+verify_sql = "SELECT id, fee FROM dst_out ORDER BY id"
+expected_rows = "1|1\n3|4"
+
+[[case]]
+id = "D7-16"
+title = "ogagila Pagila 业务账单函数 get_customer_balance（多表聚合 + INTERVAL 算术）"
+dimension = "D7"
+source_group = "local_gauss"
+source_ref = "c2j/ogagila@b472aca:sqls/program/functions.sql:L57-L100"
+setup_sql = [
+  "CREATE TABLE film(film_id INTEGER, rental_rate DECIMAL(5,2), rental_duration INTEGER);",
+  "CREATE TABLE inventory(inventory_id INTEGER, film_id INTEGER);",
+  "CREATE TABLE rental(rental_id INTEGER, inventory_id INTEGER, customer_id INTEGER, rental_date TIMESTAMP, return_date TIMESTAMP);",
+  "CREATE TABLE payment(payment_id INTEGER, customer_id INTEGER, amount DECIMAL(5,2), payment_date TIMESTAMP);",
+  "INSERT INTO film VALUES (1, 4.99, 3);",
+  "INSERT INTO inventory VALUES (10, 1);",
+  "INSERT INTO rental VALUES (100, 10, 7, TIMESTAMP '2025-07-01 00:00:00', TIMESTAMP '2025-07-06 00:00:00');",
+  "INSERT INTO payment VALUES (1000, 7, 2.00, TIMESTAMP '2025-07-02 00:00:00');",
+]
+routines = ["""
+CREATE OR REPLACE FUNCTION get_customer_balance(p_customer_id INTEGER, p_effective_date TIMESTAMP) RETURNS NUMERIC
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_rentfees DECIMAL(5,2);
+  v_overfees INTEGER;
+  v_payments DECIMAL(5,2);
+BEGIN
+  SELECT COALESCE(SUM(film.rental_rate), 0) INTO v_rentfees
+    FROM film, inventory, rental
+   WHERE film.film_id = inventory.film_id
+     AND inventory.inventory_id = rental.inventory_id
+     AND rental.rental_date <= p_effective_date
+     AND rental.customer_id = p_customer_id;
+
+  SELECT COALESCE(SUM(
+    CASE WHEN (rental.return_date - rental.rental_date) > (film.rental_duration * '1 day'::interval)
+         THEN (EXTRACT(EPOCH FROM (rental.return_date - rental.rental_date
+                                   - film.rental_duration * '1 day'::interval)) / 86400)::int
+         ELSE 0
+    END), 0) INTO v_overfees
+    FROM rental, inventory, film
+   WHERE film.film_id = inventory.film_id
+     AND inventory.inventory_id = rental.inventory_id
+     AND rental.rental_date <= p_effective_date
+     AND rental.customer_id = p_customer_id;
+
+  SELECT COALESCE(SUM(payment.amount), 0) INTO v_payments
+    FROM payment
+   WHERE payment.payment_date <= p_effective_date
+     AND payment.customer_id = p_customer_id;
+
+  RETURN v_rentfees + v_overfees - v_payments;
+END;
+$$;
+"""]
+call_routine = "get_customer_balance"
+call_args = ["7", "'2025-07-10 00:00:00'"]
+disposition = "PASS"
+expected_return = "4.99"
+
+[[case]]
+id = "D7-17"
+title = "openGauss AUTHID CURRENT_USER 包头与 PL 表达式 CAST(x AS TEXT)"
+dimension = "D7"
+source_group = "opengauss_server"
+source_ref = "opengauss/openGauss-server@33f3e148:src/test/regress/sql/hw_package.sql:L74-L78 & plpgsql.sql:L1444 (expected: hw_package.out)"
+routines = ["""
+CREATE OR REPLACE PACKAGE pkg_auth AUTHID CURRENT_USER IS
+  FUNCTION f_cast(p_n IN INT) RETURN VARCHAR2;
+END pkg_auth;
+""", """
+CREATE OR REPLACE PACKAGE BODY pkg_auth IS
+  FUNCTION f_cast(p_n IN INT) RETURN VARCHAR2 IS
+  BEGIN
+    RETURN CAST(p_n AS TEXT);
+  END;
+END pkg_auth;
+"""]
+call_routine = "pkg_auth.f_cast"
+call_args = ["42"]
+disposition = "COMPILE_GAP"
+expected_stage = "register"
+expected_domain = "ENGINE"
+expected_code = "ENG-0026"
+expected_msg_contains = "TypeCast"
