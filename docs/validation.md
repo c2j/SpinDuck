@@ -5441,7 +5441,85 @@ byfund Off ~0.15s vs Batch ~2.8s。Batch 耗时随规模亚线性（purchase
   不一致——同源铁律只承诺同一 SQL 与同一标签口径，不承诺跨时点
   稳定，下游不得把 `arm=` 当稳定契约消费。
 - 不声称 release 构建性能（全部数字为 debug 构建实测）。
-<<<<<<< HEAD
+- 不声称 §12.3(e) 目标可观测形态已实现：逐臂明细行
+  （`arm=… verdict=… unchecked=…`）、`guards=N/M` 计数、
+  `arm=none` 字段、未选中臂 `Unchecked(control-flow-excluded)`、
+  守卫级 `arm=` 均**未实现**。当前面只有：判定行 `arm=then|else`
+  后缀（converted/conditional 同源）+ 守卫清单只列选中臂。
+- 不声称 route 判别式/守卫支持帧绑定：渲染产物含 `$v_*` 占位符
+  即计划期 `Skipped(UnsupportedControlFlow)`（bind-free 前提由
+  `route::reject_frame_binds` 词法扫描强制，V54.6-N1）。
+
+### V54.6 评审修订记录（PR#63 第三轮 → 处置）
+
+- **N-1 route/判别式帧绑定崩溃（P2，v0.2.4 存量缺陷）** → 已修：
+  `route::discriminator`/`route::guard` 渲染后经 `shape::Tokens`
+  词法扫描 `$v_*` 占位符，命中即 `Skipped(UnsupportedControlFlow)`
+  计划期拒绝——`call`/`compile --admit` 两路均安全回退解释器，
+  不再 KERNEL-0010。守护测试
+  `fallback::should_reject_route_lookup_with_frame_bound_filter`
+  （修复前实测 KERNEL-0010 `Invalid parameter name: v_v_f`，
+  修复后 Skipped + 行集全等）。`entry.rs` bind-free 注释同步更正；
+  `route::tests` 两条单测锁定占位符命中与字面量/引号内 `$v_` 不误拒。
+- **复核补漏（同轮自查）**：V54.1 表后「不受影响」句改为「purchase
+  仅判定行 `arm=` 后缀、非收缩」；V54.4 测试 17 映射补两条 CLI 契约
+  测试名；设计 §3.2 `arm=none`/守卫行字段处加实现口径指针。
+- **N-2 门 1 例外缺口** → 已修：设计 §12.5 门 1 增第二处批准例外
+  （仍 Converted 的双臂判定行透出 `arm=` 片段）。
+- **N-3 可观测口径** → 已修：设计 §12.3(e) 示例标注为目标形态并
+  列出未实现项；§12.7 Ask-first 第 1 条注明 `control-flow-excluded`
+  本版不实现；V54.5 不声称清单同步补齐。
+- **N-4 测试收紧** → 已修：admit 断言改整行锚定
+  `ADMIT copy_partial converted arm=else|then` 并覆盖 THEN 象限；
+  `call` 侧断言同步整行锚定 + `err == ""`；新增
+  `run::tests::should_render_arm_suffix_on_conditional_verdict_line`
+  覆盖 conditional 行 `arm_suffix`；新 CLI 测试登记 V54.4 映射。
+- **N-5 fixture 去重** → 已修：`DUAL_ARM_COPY_PARTIAL`/
+  `DUAL_ARM_SCHEMA` 上收到 `tests/cli.rs`，call/compile_admit 共用。
+
+### V54.7 复审降级口径 + THEN 臂准入超集（合并模拟评审会签，PR#63 第四轮）
+
+来源：PR#63 评审 comment-7126643938 + 合并树 `sim/pr62-63-merged`
+（main + PR#62 + PR#63 三方合并）V55.4 根因分析。三项处置：
+
+1. **THEN 臂证明失败 → 静默降级单臂**（语义会签，反转「单臂失败
+   整体拒绝」）：`analyze_then_arm` 失败 `.ok()` 丢弃备选；
+   `gen_arm_plan` 先证 THEN 臂 `generate()`，失败同样降级
+   （`generate(...)?.ok()`，`EngineError` 仍上抛）。降级产物 =
+   `discriminator=None` 单臂 ELSE 计划 + `route_guards` 守
+   「THEN 不可达」：ELSE 活跃数据 `Converted{arm:None}`，THEN
+   活跃数据运行态守卫拒绝 `Skipped{UnsupportedControlFlow}`——
+   该拒绝点即 PR#62 `try_loop_parallel_region` 接管触发点，
+   恢复 SO→LP 派发缺口（本分支无 LP，`Parallelized` 断言随
+   PR#62 合入补齐）。**与合并树的差异如实登记**：合并树仅降级
+   分析期失败、生成期失败仍整体拒绝；本分支按会签口径把降级
+   扩到生成期（`copy_route` 表达式写场景由此转为降级而非
+   `Skipped{UnsupportedWrite}`），覆盖面更大且同样保守。
+2. **THEN 臂准入超集**（合并树 `arm_query`/`finish_arm` 移植）：
+   TrapGroup 路由 IF 的 THEN 臂不再限 `parse_then_case_sink`
+   （case_sink×sys_dummy），改走 `lookup::parse_total` 全定义
+   证明 + 处理器重置兜底 + 组内局部死（豁免区 = ELSE 臂 pc
+   区间）；`finish_arm` 不记 route（臂计划无路由守卫，运行期
+   判别式选臂）。`fallback_if_group_at` 升级结构化 `IfGroup`
+   返回（cond/group/resume/else_start/then_range/else_range/
+   resets），`RouteSite::TrapGroup` 去 `push_pc`。守护
+   `fallback::should_convert_route_if_when_both_arms_are_
+   convertible`（合并树移植，THEN=普通 SELECT INTO+CASE 写汇
+   双臂 route='1'/'0' 均 `Converted`）转绿；byfund TrapGroup
+   路由 IF 形态由此可证。
+3. **`set_oriented_lookup_top1.rs` 生效性复核**：复审称「未注册
+   + 无父模块声明」——实测 `guard_set_oriented_lookup.rs:37`
+   `#[path] mod top1` 自 `6e57f85` 起已挂接，`guard_set_
+   oriented_lookup` 目标在 Cargo.toml:132 已注册，14 个用例
+   实际在跑（独立编译报错仅因误当独立目标）。断言按降级口径
+   重写：`top1::should_downgrade_to_single_arm_and_reject_then_
+   at_runtime_when_arm_unproven`（ELSE 数据 `Converted{arm:None}`
+   ×4 seed；THEN 数据 `'1'/'X'` → `Skipped{UnsupportedControlFlow}`
+   + 行集与 Off 全等）；新增
+   `fallback::should_reject_at_runtime_for_lp_takeover_when_then_
+   arm_unconvertible`（THEN 臂双变量 INTO 不可证 → 分析期降级 →
+   运行态拒绝，SO 侧接管点守护）。
+
 ## V55. loop-parallel + SO 行级混合落地与 PR#62 评审修复实证（2026-11-24）
 
 > 编号说明：PR#62 与 PR#63 各自将实证登记为 V52（编号撞车）；合并模拟
@@ -5644,86 +5722,6 @@ PR#62 devin 按评审任务（task_id=pr62-fix-001）完成三：
 （zz 探针截断前）；**byfund_branch 场景独立复验 1 passed / 0 failed**
 （1422s，四配置 OUT 断言全过，ENG-0032 未再现——d854214 回灌方案 + a3ab5b0
 命名隔离叠加生效）。终局集成预期：byfund_branch 集合化恢复可用。
-=======
-- 不声称 §12.3(e) 目标可观测形态已实现：逐臂明细行
-  （`arm=… verdict=… unchecked=…`）、`guards=N/M` 计数、
-  `arm=none` 字段、未选中臂 `Unchecked(control-flow-excluded)`、
-  守卫级 `arm=` 均**未实现**。当前面只有：判定行 `arm=then|else`
-  后缀（converted/conditional 同源）+ 守卫清单只列选中臂。
-- 不声称 route 判别式/守卫支持帧绑定：渲染产物含 `$v_*` 占位符
-  即计划期 `Skipped(UnsupportedControlFlow)`（bind-free 前提由
-  `route::reject_frame_binds` 词法扫描强制，V54.6-N1）。
-
-### V54.6 评审修订记录（PR#63 第三轮 → 处置）
-
-- **N-1 route/判别式帧绑定崩溃（P2，v0.2.4 存量缺陷）** → 已修：
-  `route::discriminator`/`route::guard` 渲染后经 `shape::Tokens`
-  词法扫描 `$v_*` 占位符，命中即 `Skipped(UnsupportedControlFlow)`
-  计划期拒绝——`call`/`compile --admit` 两路均安全回退解释器，
-  不再 KERNEL-0010。守护测试
-  `fallback::should_reject_route_lookup_with_frame_bound_filter`
-  （修复前实测 KERNEL-0010 `Invalid parameter name: v_v_f`，
-  修复后 Skipped + 行集全等）。`entry.rs` bind-free 注释同步更正；
-  `route::tests` 两条单测锁定占位符命中与字面量/引号内 `$v_` 不误拒。
-- **复核补漏（同轮自查）**：V54.1 表后「不受影响」句改为「purchase
-  仅判定行 `arm=` 后缀、非收缩」；V54.4 测试 17 映射补两条 CLI 契约
-  测试名；设计 §3.2 `arm=none`/守卫行字段处加实现口径指针。
-- **N-2 门 1 例外缺口** → 已修：设计 §12.5 门 1 增第二处批准例外
-  （仍 Converted 的双臂判定行透出 `arm=` 片段）。
-- **N-3 可观测口径** → 已修：设计 §12.3(e) 示例标注为目标形态并
-  列出未实现项；§12.7 Ask-first 第 1 条注明 `control-flow-excluded`
-  本版不实现；V54.5 不声称清单同步补齐。
-- **N-4 测试收紧** → 已修：admit 断言改整行锚定
-  `ADMIT copy_partial converted arm=else|then` 并覆盖 THEN 象限；
-  `call` 侧断言同步整行锚定 + `err == ""`；新增
-  `run::tests::should_render_arm_suffix_on_conditional_verdict_line`
-  覆盖 conditional 行 `arm_suffix`；新 CLI 测试登记 V54.4 映射。
-- **N-5 fixture 去重** → 已修：`DUAL_ARM_COPY_PARTIAL`/
-  `DUAL_ARM_SCHEMA` 上收到 `tests/cli.rs`，call/compile_admit 共用。
-
-### V54.7 复审降级口径 + THEN 臂准入超集（合并模拟评审会签，PR#63 第四轮）
-
-来源：PR#63 评审 comment-7126643938 + 合并树 `sim/pr62-63-merged`
-（main + PR#62 + PR#63 三方合并）V55.4 根因分析。三项处置：
-
-1. **THEN 臂证明失败 → 静默降级单臂**（语义会签，反转「单臂失败
-   整体拒绝」）：`analyze_then_arm` 失败 `.ok()` 丢弃备选；
-   `gen_arm_plan` 先证 THEN 臂 `generate()`，失败同样降级
-   （`generate(...)?.ok()`，`EngineError` 仍上抛）。降级产物 =
-   `discriminator=None` 单臂 ELSE 计划 + `route_guards` 守
-   「THEN 不可达」：ELSE 活跃数据 `Converted{arm:None}`，THEN
-   活跃数据运行态守卫拒绝 `Skipped{UnsupportedControlFlow}`——
-   该拒绝点即 PR#62 `try_loop_parallel_region` 接管触发点，
-   恢复 SO→LP 派发缺口（本分支无 LP，`Parallelized` 断言随
-   PR#62 合入补齐）。**与合并树的差异如实登记**：合并树仅降级
-   分析期失败、生成期失败仍整体拒绝；本分支按会签口径把降级
-   扩到生成期（`copy_route` 表达式写场景由此转为降级而非
-   `Skipped{UnsupportedWrite}`），覆盖面更大且同样保守。
-2. **THEN 臂准入超集**（合并树 `arm_query`/`finish_arm` 移植）：
-   TrapGroup 路由 IF 的 THEN 臂不再限 `parse_then_case_sink`
-   （case_sink×sys_dummy），改走 `lookup::parse_total` 全定义
-   证明 + 处理器重置兜底 + 组内局部死（豁免区 = ELSE 臂 pc
-   区间）；`finish_arm` 不记 route（臂计划无路由守卫，运行期
-   判别式选臂）。`fallback_if_group_at` 升级结构化 `IfGroup`
-   返回（cond/group/resume/else_start/then_range/else_range/
-   resets），`RouteSite::TrapGroup` 去 `push_pc`。守护
-   `fallback::should_convert_route_if_when_both_arms_are_
-   convertible`（合并树移植，THEN=普通 SELECT INTO+CASE 写汇
-   双臂 route='1'/'0' 均 `Converted`）转绿；byfund TrapGroup
-   路由 IF 形态由此可证。
-3. **`set_oriented_lookup_top1.rs` 生效性复核**：复审称「未注册
-   + 无父模块声明」——实测 `guard_set_oriented_lookup.rs:37`
-   `#[path] mod top1` 自 `6e57f85` 起已挂接，`guard_set_
-   oriented_lookup` 目标在 Cargo.toml:132 已注册，14 个用例
-   实际在跑（独立编译报错仅因误当独立目标）。断言按降级口径
-   重写：`top1::should_downgrade_to_single_arm_and_reject_then_
-   at_runtime_when_arm_unproven`（ELSE 数据 `Converted{arm:None}`
-   ×4 seed；THEN 数据 `'1'/'X'` → `Skipped{UnsupportedControlFlow}`
-   + 行集与 Off 全等）；新增
-   `fallback::should_reject_at_runtime_for_lp_takeover_when_then_
-   arm_unconvertible`（THEN 臂双变量 INTO 不可证 → 分析期降级 →
-   运行态拒绝，SO 侧接管点守护）。
->>>>>>> 0657715
 
 ### V55.4b 终局集成矩阵（两 PR 修复全部落地后，2026-11-25）
 
