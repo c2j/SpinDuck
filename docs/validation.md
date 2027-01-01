@@ -2025,6 +2025,7 @@ architecture §3.5 补注与 `writebuf.rs` 头注释。
 - **口径注记**：`KERNEL-0010` 是 exec_native 对所有 DuckDB 错误的统一映射，
   **不承担 BatchSkip 的判别维度**——判别信号是事件本身 + message 文本
   （architecture §11.2 已注）。
+
 ## V27. 生产 GaussDB 接入的前置取证（A0a，本机半程）：三处"看着绿、其实没跑"取到一手证据，并订正本节自记的两个数
 
 **范围口径**：`docs/design-production-gaussdb.md` 把取证阶段拆成 A0a（本机，零功能改动）与
@@ -3723,6 +3724,7 @@ connect gaussdb: EngineError { domain: Env, code: ErrorCode("ENV-0020"), message
 | `docs/architecture.md` | 新增 §13.9（口径四段表 + 退出码）；§13.8 表行扩为"执行/计划/部署/核验/比对面" | 设计正文 |
 | `docs/validation.md` | 本节 V35 | 实证登记 |
 | `docs/design-production-gaussdb.md` | §1 A5 行、§6.2 口径、§7 A5 本机半边判据、§8 残余 | 仅设计文档 |
+
 ## V36. 与主干 V26（性能轮 / `v0.1.3`）合并：编号让位、两套 CLI 契约并存，全部门禁在合并树上重取
 
 **为什么有这一节**：PR #8 的基线是 `cbaaae5`（V25 之后），主干随后合入 PR #7 =
@@ -4021,7 +4023,7 @@ exit 2、真实参 `100` → RETURN 0.08 exit 0；规则项目 `compile` 绿且 
 --rules）同绿（RETURN 5）——报告 F1 的"体检绿、运行红"路径关闭；`plan`/`verify` 定位失败
 消息不再含 verify 字样；usage `call --plan` 行含 `--rules` 与规则口径说明。
 
-## V27. 物化 COPY STREAM 快路径实证（V27 提案 PR-A，2026-11-11）
+## V38a. 物化 COPY STREAM 快路径实证（原误记 V27；V27 提案 PR-A，2026-11-11）
 
 > 设计与决策链见 `docs/materialize-copystream-design.md`（含 fastaas 参照、
 > 真实例 17 表 ≈740 万行 / 64 分钟的现状画像与 PR 划分）。本节只记实证。
@@ -5643,12 +5645,13 @@ PR#62 修复（建议：重放缓存按函数语义命名与计划缓存共用�
 - `SkipReason::HybridPreflightFailed` 补 kebab 名 `hybrid-preflight-failed`
   （PR#62 未注册，`--on-skip-error-if` 需要可引用名）。
 - docs 编号：PR#62/PR#63 各自登记 V52 撞号，PR#62 段顺延为 V55。
+
 ## V56. PR#62 二轮评审修复实证（2026-11-25）
 
 > 编号说明：本段由 PR#62 devin 以 V53 自编号，与 PR#63 的 V53 撞号，
-> 合并树顺延为 V56（PR#62 此前实证见 V55）。
+> 合并树顺延为 V56（PR#62 此前实证见 V55）。以下子节已归正为 `V56.1`–`V56.3`（原 `V53.1`–`V53.3`）。
 
-### V53.1 修复项
+### V56.1 修复项（原 V53.1）
 
 - **物化失败事务毒化（P1-1）**：`materialize_hcur` CTAS、
   `rebind_hcur_cursor`/`hcur_order_ok` 取数查询失败会把事务打入
@@ -5680,7 +5683,7 @@ PR#62 修复（建议：重放缓存按函数语义命名与计划缓存共用�
   行集/OUT ≡ Off）；`exc_rows` 重构为收 `&[BoundGuard]` 并补三态
   单测（正常集/畸形→None/空集）。
 
-### V53.2 实证
+### V56.2 实证（原 V53.2）
 
 - `zz_so_status_byfund_branch`（临时探针，已删）：byfund_branch
   scale=1000 下 SO `Converted`（混合路径），期间真实触发
@@ -5691,7 +5694,7 @@ PR#62 修复（建议：重放缓存按函数语义命名与计划缓存共用�
 - `cargo test --test set_oriented_dummy`（含新混合守护）、
   `cargo test --lib`（748 项，含 exc_rows/callmat 新单测）通过。
 
-### V53.3 不声称
+### V56.3 不声称（原 V53.3）
 
 - 不声称重建路径性能无损：`ensure_hcur` 重建为罕见路径（仅当
   重放行例程调用回滚撤销临时表时触发），5000 行规模下约 20 条
